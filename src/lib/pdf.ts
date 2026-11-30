@@ -2,7 +2,7 @@ import { PDFDocument, StandardFonts, rgb, type PDFFont, type PDFImage, type PDFP
 import { currentUser, db } from './db';
 import { localChange } from './events';
 import { exportFileName } from './paths';
-import { loadInventoryData, ratingSummary, type InventoryData, type ItemState } from './state';
+import { loadInventoryData, ratingSummary, resolutionText, type DisputeResolution, type InventoryData, type ItemState } from './state';
 import type { Entry, ExportRecord, IssuePayload, Item, NotePayload, Photo, ReplyPayload, ReviewPayload, SignaturePayload } from './types';
 import { formatDate, formatDateTime, inventoryTypeLabel, nowIso, uuid } from './util';
 
@@ -120,13 +120,27 @@ class Writer {
   }
 }
 
+/** Smaller thumbnails for a copy that has to fit in an email. 0 = normal. */
+let compactEdge = 0;
+
+async function shrink(blob: Blob, edge: number): Promise<Blob> {
+  const bmp = await createImageBitmap(blob);
+  const k = Math.min(1, edge / Math.max(bmp.width, bmp.height));
+  const c = document.createElement('canvas');
+  c.width = Math.max(1, Math.round(bmp.width * k));
+  c.height = Math.max(1, Math.round(bmp.height * k));
+  c.getContext('2d')!.drawImage(bmp, 0, 0, c.width, c.height);
+  return new Promise((res, rej) => c.toBlob((b) => (b ? res(b) : rej(new Error('encode'))), 'image/jpeg', 0.6));
+}
+
 async function thumbImage(doc: PDFDocument, photo: Photo, cache: Map<string, PDFImage | null>): Promise<PDFImage | null> {
   if (cache.has(photo.id)) return cache.get(photo.id)!;
   const rec = await db.blobs.get(`${photo.id}:thumb`);
   let img: PDFImage | null = null;
   if (rec) {
     try {
-      img = await doc.embedJpg(new Uint8Array(await rec.blob.arrayBuffer()));
+      const blob = compactEdge ? await shrink(rec.blob, compactEdge) : rec.blob;
+      img = await doc.embedJpg(new Uint8Array(await blob.arrayBuffer()));
     } catch {
       img = null;
     }
@@ -198,6 +212,8 @@ function issueLines(w: Writer, issues: Entry[]) {
 }
 
 /** Review, dispute and reply lines for an item, oldest first. */
+let resolutions = new Map<string, DisputeResolution>();
+
 function threadLines(s: ItemState | undefined): { text: string; color: ReturnType<typeof rgb> }[] {
   if (!s) return [];
   const out: { text: string; color: ReturnType<typeof rgb> }[] = [];
@@ -205,7 +221,15 @@ function threadLines(s: ItemState | undefined): { text: string; color: ReturnTyp
   for (const e of thread) {
     const who = `${e.authorName || e.authorRole}, ${formatDateTime(e.createdAt)}`;
     if (e.type === 'agree') out.push({ text: `Tenant agreed (${who})`, color: rgb(0.08, 0.45, 0.2) });
-    else if (e.type === 'dispute') out.push({ text: `Tenant disputed (${who}): ${(e.payload as ReviewPayload).reason || ''}`, color: RED });
+    else if (e.type === 'dispute') {
+      out.push({ text: `Tenant disputed (${who}): ${(e.payload as ReviewPayload).reason || ''}`, color: RED });
+      const r = resolutions.get(e.id);
+      if (r)
+        out.push({
+          text: r.status === 'open' ? 'Dispute not answered.' : `Resolved: ${resolutionText(r, 'tenant')}${r.at ? ' (' + formatDateTime(r.at) + ')' : ''}`,
+          color: r.status === 'open' ? RED : rgb(0.08, 0.45, 0.2),
+        });
+    }
     else out.push({ text: `Reply (${who}): ${(e.payload as ReplyPayload).text}`, color: INK });
   }
   return out;
@@ -273,6 +297,7 @@ export async function buildPdf(data: InventoryData): Promise<Uint8Array> {
   const user = await currentUser();
   const { inventory: inv, property: p, tenancy: t } = data;
   const cache = new Map<string, PDFImage | null>();
+  resolutions = new Map(data.disputes.map((d) => [d.entry.id, d.resolution]));
   doc.setTitle(`${inventoryTypeLabel(inv.type)} inventory - ${p.address}`);
   doc.setAuthor(user?.name || 'Inventory App');
   doc.setCreator('Inventory App');
@@ -487,4 +512,26 @@ export async function createExport(inventoryId: string): Promise<ExportRecord> {
   });
   localChange();
   return rec;
+}
+
+/**
+ * A copy of the PDF small enough to attach to an email (Graph limits a message to about 4 MB).
+ * Uses the signed export if it fits; otherwise rebuilds it with smaller photo thumbnails.
+ */
+export async function pdfForEmail(inventoryId: string, exportId: string, maxBytes: number): Promise<{ blob: Blob; reduced: boolean } | null> {
+  const full = (await db.blobs.get(`${exportId}:pdf`))?.blob;
+  if (full && full.size <= maxBytes) return { blob: full, reduced: false };
+  const data = await loadInventoryData(inventoryId);
+  if (!data) return null;
+  for (const edge of [240, 160, 100]) {
+    compactEdge = edge;
+    try {
+      const bytes = await buildPdf(data);
+      const blob = new Blob([bytes as BlobPart], { type: 'application/pdf' });
+      if (blob.size <= maxBytes) return { blob, reduced: true };
+    } finally {
+      compactEdge = 0;
+    }
+  }
+  return null;
 }

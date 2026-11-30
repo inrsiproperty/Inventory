@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react';
 import type {
   AppSettings,
   BlobRecord,
+  EmailRecord,
   Entry,
   ExportRecord,
   FileRecord,
@@ -35,6 +36,7 @@ export class InventoryDB extends Dexie {
   kv!: Table<KV, string>;
   remoteFiles!: Table<RemoteFile, string>;
   files!: Table<FileRecord, string>;
+  emails!: Table<EmailRecord, string>;
 
   constructor() {
     super('inventory-app');
@@ -56,6 +58,10 @@ export class InventoryDB extends Dexie {
     // Phase 2: signature images and other entry attachments.
     this.version(2).stores({
       files: 'id, uploadStatus, inventoryId, entryId',
+    });
+    // Emailing the signed PDF to tenants.
+    this.version(3).stores({
+      emails: 'id, status, inventoryId',
     });
   }
 }

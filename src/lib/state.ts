@@ -136,12 +136,81 @@ export function ratingSummary(item: Item, s?: ItemState): string {
 
 export type DisputeStatus = 'open' | 'answered' | 'withdrawn';
 
-/** A dispute is answered once the landlord replies or changes the rating after it, and withdrawn if the tenant later agrees. */
+/** How a dispute was resolved. Changing the rating resolves it on its own; a reply is optional. */
+export interface DisputeResolution {
+  status: 'open' | 'reclassified' | 'confirmed' | 'replied' | 'withdrawn';
+  at?: string;
+  by?: string;
+  from?: string; // rating text when the dispute was raised
+  to?: string; // rating text after the landlord changed it
+  reply?: string;
+}
+
+export function ratingText(r: RatingPayload): string {
+  const bits: string[] = [];
+  if (r.condition) bits.push(r.condition);
+  if (r.cleanliness) bits.push(r.cleanliness);
+  if (r.reading) bits.push(`${r.reading}${r.unit ? ' ' + r.unit : ''}`);
+  if (r.count !== undefined) bits.push(`${r.count} handed over`);
+  if (r.tested !== undefined) bits.push(r.tested ? 'tested: working' : 'tested: not working');
+  if (r.handedOver !== undefined) bits.push(r.handedOver ? 'handed over' : 'not handed over');
+  return bits.join(' · ') || 'not rated';
+}
+
+function ratingAt(all: Entry[], itemId: string | undefined, upTo: string, property?: Pick<Property, 'landlordId'>): RatingPayload {
+  const r: RatingPayload = {};
+  for (const e of [...all].sort((a, b) => a.createdAt.localeCompare(b.createdAt))) {
+    if (e.type !== 'rating' || e.itemId !== itemId || e.postSign || !isLandlordEntry(e, property)) continue;
+    if (e.createdAt > upTo) break;
+    for (const [k, v] of Object.entries(e.payload as RatingPayload)) if (v !== undefined && v !== null && v !== '') (r as Record<string, unknown>)[k] = v;
+  }
+  return r;
+}
+
+export function resolveDispute(d: Entry, s: ItemState | undefined, all: Entry[], property?: Pick<Property, 'landlordId'>): DisputeResolution {
+  const later = all.filter((e) => e.createdAt > d.createdAt && e.itemId === d.itemId && !e.postSign).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  const ratings = later.filter((e) => e.type === 'rating' && isLandlordEntry(e, property));
+  const replies = later.filter((e) => e.type === 'reply' && isLandlordEntry(e, property));
+  const reply = replies.at(-1);
+  if (ratings.length) {
+    const last = ratings.at(-1)!;
+    const from = ratingText(ratingAt(all, d.itemId, d.createdAt, property));
+    const to = ratingText(ratingAt(all, d.itemId, last.createdAt, property));
+    return {
+      status: from !== to ? 'reclassified' : reply ? 'replied' : 'confirmed',
+      at: last.createdAt,
+      by: last.authorName,
+      from,
+      to,
+      reply: reply ? (reply.payload as { text: string }).text : undefined,
+    };
+  }
+  if (reply) return { status: 'replied', at: reply.createdAt, by: reply.authorName, reply: (reply.payload as { text: string }).text };
+  const review = s?.reviews.get(d.authorId);
+  if (review?.type === 'agree' && review.createdAt > d.createdAt) return { status: 'withdrawn', at: review.createdAt, by: review.authorName };
+  return { status: 'open' };
+}
+
+/** A dispute is answered once the landlord changes the rating or replies after it, and withdrawn if the tenant later agrees. */
 export function disputeStatus(d: Entry, s: ItemState | undefined, all: Entry[], property?: Pick<Property, 'landlordId'>): DisputeStatus {
-  const later = all.filter((e) => e.createdAt > d.createdAt && e.itemId === d.itemId && !e.postSign);
-  if (s?.reviews.get(d.authorId)?.type === 'agree' && s.reviews.get(d.authorId)!.createdAt > d.createdAt) return 'withdrawn';
-  if (later.some((e) => (e.type === 'reply' || e.type === 'rating') && isLandlordEntry(e, property))) return 'answered';
-  return 'open';
+  const r = resolveDispute(d, s, all, property).status;
+  return r === 'open' ? 'open' : r === 'withdrawn' ? 'withdrawn' : 'answered';
+}
+
+export function resolutionText(r: DisputeResolution, viewer: Role = 'tenant'): string {
+  const who = viewer === 'landlord' ? 'You' : 'Landlord';
+  switch (r.status) {
+    case 'reclassified':
+      return `${who} changed the rating from ${r.from} to ${r.to}${r.reply ? ` and replied: "${r.reply}"` : ''}`;
+    case 'confirmed':
+      return `${who} kept the rating (${r.to})${r.reply ? ` and replied: "${r.reply}"` : ''}`;
+    case 'replied':
+      return `${who} replied: "${r.reply}"`;
+    case 'withdrawn':
+      return viewer === 'landlord' ? 'Tenant agreed with the rating after all' : 'You agreed with the rating after all';
+    default:
+      return 'Waiting for the landlord';
+  }
 }
 
 // ---------- content fingerprint ----------
@@ -220,7 +289,7 @@ export interface InventoryData {
   photos: Photo[];
   states: Map<string, ItemState>;
   issues: Entry[];
-  disputes: { entry: Entry; status: DisputeStatus }[];
+  disputes: { entry: Entry; status: DisputeStatus; resolution: DisputeResolution }[];
   openDisputes: number;
   postSign: Entry[];
   hidden: Entry[];
@@ -259,7 +328,11 @@ export async function loadInventoryData(inventoryId: string): Promise<InventoryD
   const disputes = visible
     .filter((e) => e.type === 'dispute' && !e.postSign)
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-    .map((entry) => ({ entry, status: disputeStatus(entry, states.get(entry.itemId || ''), visible, property) }));
+    .map((entry) => {
+      const resolution = resolveDispute(entry, states.get(entry.itemId || ''), visible, property);
+      const status: DisputeStatus = resolution.status === 'open' ? 'open' : resolution.status === 'withdrawn' ? 'withdrawn' : 'answered';
+      return { entry, status, resolution };
+    });
   const ratedCount = liveItems.filter((i) => isRated(i, states.get(i.id))).length;
   const reviewed = new Map<string, { name: string; count: number; agreed: number; disputed: number }>();
   for (const i of liveItems) {

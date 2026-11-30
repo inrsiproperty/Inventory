@@ -58,9 +58,10 @@ export class GraphError extends Error {
 const SIMPLE_UPLOAD_LIMIT = 4 * 1024 * 1024; // 4 MB per spec
 const CHUNK = 320 * 1024 * 10; // 3.125 MiB, a multiple of 320 KiB as Graph requires
 
-async function call(url: string, init: RequestInit = {}, auth = true): Promise<Response> {
+async function call(url: string, init: RequestInit = {}, auth: boolean | string = true): Promise<Response> {
   const headers = new Headers(init.headers);
-  if (auth) {
+  if (typeof auth === 'string') headers.set('Authorization', `Bearer ${auth}`);
+  else if (auth) {
     const token = await getToken();
     if (!token) throw new AuthNeededError();
     headers.set('Authorization', `Bearer ${token}`);
@@ -273,4 +274,39 @@ export async function deletePermission(driveId: string, itemId: string, permissi
 export function permissionEmails(p: Permission): string[] {
   const out = [p.grantedToV2?.user?.email, p.invitation?.email, ...(p.grantedToIdentitiesV2 || []).map((g) => g.user?.email)];
   return out.filter((x): x is string => !!x).map((x) => x.toLowerCase());
+}
+
+export interface MailMessage {
+  subject: string;
+  html: string;
+  to: { name: string; email: string }[];
+  cc: { name: string; email: string }[];
+  attachment?: { name: string; contentType: string; blob: Blob };
+}
+
+async function base64(blob: Blob): Promise<string> {
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
+}
+
+/** Sends an email from the signed-in user's own mailbox (Mail.Send). Attachments must be under about 3 MB. */
+export async function sendMail(token: string, m: MailMessage): Promise<void> {
+  const message: Record<string, unknown> = {
+    subject: m.subject,
+    body: { contentType: 'HTML', content: m.html },
+    toRecipients: m.to.map((r) => ({ emailAddress: { address: r.email, name: r.name } })),
+    ccRecipients: m.cc.map((r) => ({ emailAddress: { address: r.email, name: r.name } })),
+  };
+  if (m.attachment)
+    message.attachments = [
+      {
+        '@odata.type': '#microsoft.graph.fileAttachment',
+        name: m.attachment.name,
+        contentType: m.attachment.contentType,
+        contentBytes: await base64(m.attachment.blob),
+      },
+    ];
+  await call('/me/sendMail', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ message, saveToSentItems: true }) }, token);
 }

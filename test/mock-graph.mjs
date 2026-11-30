@@ -28,6 +28,7 @@ export class MockDrive {
     this.offline = false;
     this.fail = { photo503: 0, photo500: 0 };
     this.stats = { requests: 0, puts: 0, failuresInjected: 0, byKind: {}, denied: [] };
+    this.mail = []; // messages sent with /me/sendMail
     this.user = USERS['fake-token']; // landlord, kept for phase 1 tests
   }
   nextId() {
@@ -196,6 +197,23 @@ export class MockDrive {
     if (p === '/v1.0/me') {
       kind('me');
       return json(200, { id: user.id, displayName: user.displayName, mail: user.mail, userPrincipalName: user.mail });
+    }
+    if (p === '/v1.0/me/sendMail' && method === 'POST') {
+      kind('sendMail');
+      const raw = req.postData() || '';
+      if (raw.length > 4 * 1024 * 1024) return json(413, { error: { code: 'ErrorRequestEntityTooLarge', message: 'Request is too large' } });
+      const b = JSON.parse(raw);
+      const msg = b.message || {};
+      if (!msg.subject || !msg.toRecipients?.length) return json(400, { error: { code: 'ErrorInvalidRecipients', message: 'bad message' } });
+      this.mail.push({
+        from: user.mail,
+        subject: msg.subject,
+        html: msg.body?.content,
+        to: msg.toRecipients.map((r) => r.emailAddress.address),
+        cc: (msg.ccRecipients || []).map((r) => r.emailAddress.address),
+        attachments: (msg.attachments || []).map((a) => ({ name: a.name, type: a.contentType, bytes: Buffer.from(a.contentBytes, 'base64') })),
+      });
+      return json(202, null);
     }
     let m = /^\/v1\.0\/(?:me\/drive\/root|drives\/([^/]+)\/items\/([^/:]+)):\/(.+?):(\/content|\/createUploadSession|\/children)?$/.exec(p);
     if (m) {

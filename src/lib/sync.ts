@@ -3,6 +3,7 @@ import { applyStructureOp, lockIfComplete } from './actions';
 import { activeAccount, authConfigured, getToken } from './auth';
 import { ROOT_FOLDER } from './config';
 import { currentUser, db, forRemote, getSettings } from './db';
+import { pushEmails } from './email';
 import { bus } from './events';
 import * as G from './graph';
 import { ENTRY_FILE_RE, SETTINGS_PATH, entryFileName, inventoryDir, propertyRootPath, tenancyDir } from './paths';
@@ -50,7 +51,7 @@ export function useSyncStatus(): SyncStatus {
 }
 
 export async function countPending() {
-  const [photos, props, tens, invs, entries, exps, settings, files] = await Promise.all([
+  const [photos, props, tens, invs, entries, exps, settings, files, emails] = await Promise.all([
     db.photos.where('uploadStatus').equals('pending').count(),
     db.properties.where('dirty').equals(1).count(),
     db.tenancies.where('dirty').equals(1).count(),
@@ -59,8 +60,9 @@ export async function countPending() {
     db.exports.where('uploadStatus').equals('pending').count(),
     db.settings.where('dirty').equals(1).count(),
     db.files.where('uploadStatus').equals('pending').count(),
+    db.emails.where('status').equals('pending').count(),
   ]);
-  return { pendingPhotos: photos, pendingChanges: props + tens + invs + entries + exps + settings + files };
+  return { pendingPhotos: photos, pendingChanges: props + tens + invs + entries + exps + settings + files + emails };
 }
 
 async function refreshCounts() {
@@ -674,6 +676,8 @@ async function cycle() {
     await pushInventories();
     await pushEntries();
     await pushExports();
+    // Email the signed PDF to tenants (landlord's phone, once Microsoft has allowed it).
+    await pushEmails(isFatal);
     await refreshCounts();
     setStatus({ state: 'idle', lastSyncAt: new Date().toISOString(), detail: undefined });
   } catch (e) {

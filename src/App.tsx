@@ -1,7 +1,7 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { ReportIssueFab, UIProvider } from './components/Overlays';
 import { migrateLandlordInfo } from './lib/actions';
-import { initAuth } from './lib/auth';
+import { initAuth, takeReturnRoute } from './lib/auth';
 import { currentUser, db, getKV, getSettings, setKV, useLive } from './lib/db';
 import { getMe } from './lib/graph';
 import { useRoute } from './lib/router';
@@ -42,6 +42,8 @@ function useSession() {
         console.error(e);
         error = e instanceof Error ? e.message : 'Sign-in failed';
       }
+      const back = takeReturnRoute();
+      if (back && !window.location.hash.startsWith('#/')) history.replaceState(null, '', window.location.pathname + back);
       const user = await currentUser();
       if (user) await migrateLandlordInfo();
       setState({ ready: true, signedIn: !!user, error });

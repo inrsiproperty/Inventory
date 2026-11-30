@@ -389,6 +389,22 @@ try {
     }),
   );
 
+  // ---------- Extra: emailing a PDF that is too big to attach as-is ----------
+  await page.evaluate(() => localStorage.setItem('inventory.maxEmailAttachmentBytes', String(1024 * 1024)));
+  await goHash(page, `#/inventory/${invId}/export`);
+  await page.getByTestId('email-pdf').first().click();
+  await page.waitForSelector('[data-testid=email-status][data-status=needs-consent]', { timeout: 30000 });
+  await Promise.all([page.waitForEvent('load'), page.getByTestId('allow-email').click()]);
+  await page.waitForSelector('[data-testid=email-status][data-status=sent]', { timeout: 120000 });
+  const m = drive.mail.at(-1);
+  const a = m?.attachments?.[0];
+  if (a) await fs.writeFile(path.join(outDir, 'emailed-reduced.pdf'), a.bytes);
+  note(
+    'Extra: large PDF emailed as a reduced copy',
+    !!a && a.bytes.length <= 1024 * 1024 && a.bytes.slice(0, 5).toString() === '%PDF-' && /reduced/.test(m.html) && m.to.includes('alex.morgan@example.com'),
+    `the full PDF is ${(pdfRemote[0].size / 1024 / 1024).toFixed(1)} MB; with the attachment limit set to 1 MB for this test, the app rebuilt it with smaller photo thumbnails (${((a?.bytes.length || 0) / 1024).toFixed(0)} KB) and said so in the email`,
+  );
+
   // ---------- Extra: eTag conflict on inventory.json ----------
   drive.touch(invJson.path);
   const bedroom = rooms.find((r) => r.name === 'Bedroom 2');

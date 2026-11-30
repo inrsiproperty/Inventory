@@ -92,15 +92,17 @@ Everything works with no signal. The cloud icon at the top of each screen shows 
 
 **Landlord**
 1. On the property page, tap **Send to tenant**. The property folder in your OneDrive is shared with each tenant's email (edit access, Microsoft sign-in required), and Microsoft emails them an invitation. The app then shows a link: send it by text or email too, because it opens the app straight on the inventory. The 7-day review window starts now.
-2. Disputes show as a red badge on the property and the inventory. Open **Issues and disputes**, reply, or change the rating. A dispute counts as answered once you reply or change the rating after it.
+2. Disputes show as a red badge on the property and the inventory. Open **Issues and disputes**. On each dispute you can **reclassify** the item there and then by tapping the new condition, and you don't need to reply. Or keep the rating and reply. Either resolves it, and the tenant sees what you did.
 3. Tap **Review and sign**, tick the box, type your name and sign with your finger. Once everyone has signed the same version, your phone locks the inventory: it becomes read-only, gets a content fingerprint and a lock date, and the signed PDF is saved to `exports/` in OneDrive.
-4. If the tenant hasn't signed when the 7 days are up, you can lock it as "issued, not signed by tenant". This is recorded on the PDF.
-5. At the end of the tenancy, tap **Remove tenant** on the property page. OneDrive stops their access straight away. They keep anything already on their phone.
+4. The signed PDF is then **emailed to each tenant** from your own Microsoft email address, with a copy to you. The first time, the app asks you to **Allow emailing**, which is a one-off Microsoft permission to send mail; tenants are never asked for it. If the PDF is too big to attach (over about 2.8 MB), the email carries a copy with smaller photos and says the full-quality PDF is in the shared folder. You can also email any PDF from **Export and share**, and turn the automatic email off in Settings.
+5. If the tenant hasn't signed when the 7 days are up, you can lock it as "issued, not signed by tenant". This is recorded on the PDF.
+6. At the end of the tenancy, tap **Remove tenant** on the property page. OneDrive stops their access straight away. They keep anything already on their phone.
 
 **Tenant**
 1. Open the link, read the privacy notice, and sign in with the invited email. A free Microsoft account is fine.
 2. Tap **Review items**. On each item, tap **Agree**, which moves you on to the next one, or **Something's not right**, which asks for a short reason and ideally a photo. You can also add photos, notes and issues.
-3. Tap **Review complete: sign**. If anything changes after you sign, you'll be asked to sign again, because a signature only counts for the exact content it signed.
+3. **Issues and disputes** lists your disputes in two groups, waiting for the landlord and resolved. Each resolved one says what happened, for example "Landlord changed the rating from Good to Poor" or the landlord's reply.
+4. Tap **Review complete: sign**. If anything changes after you sign, you'll be asked to sign again, because a signature only counts for the exact content it signed.
 
 **Rules the app enforces**
 - Only the landlord can set ratings or change rooms and items. Only tenants can agree or dispute.

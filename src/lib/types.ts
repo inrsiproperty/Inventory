@@ -305,9 +305,25 @@ export interface RoomTemplate {
   special?: boolean; // always included (meters, keys, safety, documents)
 }
 
+export interface EmailRecord {
+  id: string;
+  inventoryId: string;
+  propertyId: string;
+  exportId: string;
+  to: { name: string; email: string }[];
+  cc: { name: string; email: string }[];
+  subject: string;
+  status: 'pending' | 'needs-consent' | 'sent' | 'failed';
+  createdAt: string;
+  sentAt?: string;
+  note?: string; // e.g. "photos reduced to fit the email"
+  sync?: SyncMeta;
+}
+
 export interface AppSettings {
   key: 'app';
   dateStamp: boolean;
+  emailSignedPdf?: boolean; // default on: email the signed PDF to tenants when it locks
   maxEdge: number;
   jpegQuality: number;
   templates: RoomTemplate[];

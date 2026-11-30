@@ -45,9 +45,18 @@ export class PublicClientApplication {
     location.reload();
     await new Promise(() => undefined);
   }
-  async acquireTokenSilent(_r?: unknown) {
+  async acquireTokenSilent(r?: { scopes?: string[]; account?: unknown }) {
     if (!sessionStorage.getItem(KEY)) throw new InteractionRequiredAuthError('interaction_required');
+    // Mail.Send needs its own one-off consent, like the real incremental consent.
+    if (r?.scopes?.includes('Mail.Send') && !localStorage.getItem('fake-mail-consent')) throw new InteractionRequiredAuthError('consent_required');
     return { accessToken: TOKENS[who()] };
+  }
+  async acquireTokenRedirect(r?: { scopes?: string[]; account?: unknown }) {
+    (window as unknown as { __consentScopes: unknown }).__consentScopes = r?.scopes;
+    if (r?.scopes?.includes('Mail.Send')) localStorage.setItem('fake-mail-consent', '1');
+    history.replaceState(null, '', location.pathname + '#code=fake');
+    location.reload();
+    await new Promise(() => undefined);
   }
   async logoutRedirect(_r?: unknown) {
     sessionStorage.removeItem(KEY);

@@ -64,6 +64,15 @@ checks.append(
     )
 )
 
+red = os.path.join(out, 'emailed-reduced.pdf')
+if os.path.exists(red):
+    rr = pypdf.PdfReader(red)
+    rflat = re.sub(r'\s+', ' ', '\n'.join(p.extract_text() or '' for p in rr.pages))
+    rimgs = sum(len(p.images) for p in rr.pages)
+    missing_r = [r for r in exp['rooms'] if r not in rflat]
+    checks.append(('Extra: reduced emailed PDF is complete', not missing_r and rimgs >= exp['photos'] and len(rr.pages) == len(reader.pages),
+                   f'{len(rr.pages)} pages (same as the full PDF), all {len(exp["rooms"])} rooms, {rimgs} thumbnails, {os.path.getsize(red)/1024:.0f} KB'))
+
 for c in checks:
     print(('PASS' if c[1] else 'FAIL'), c[0] + ':', c[2])
 res['results'].extend({'id': c[0], 'pass': bool(c[1]), 'detail': c[2]} for c in checks)

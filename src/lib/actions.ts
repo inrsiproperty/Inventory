@@ -462,9 +462,35 @@ export async function lockInventory(invId: string, reason: 'all-signed' | 'issue
     dirty: 1,
   });
   localChange();
-  // The signed PDF is generated on the phone and queued for OneDrive.
+  // The signed PDF is generated on the phone and queued for OneDrive, then emailed to the tenants.
   const { createExport } = await import('./pdf');
-  await createExport(invId);
+  const exp = await createExport(invId);
+  const settings = await getSettings();
+  if (settings.emailSignedPdf !== false) await queuePdfEmail(invId, exp.id);
+}
+
+/** Queue an email with the PDF to every current tenant (copy to the landlord). Sent by the sync engine. */
+export async function queuePdfEmail(invId: string, exportId: string): Promise<number> {
+  const data = await loadInventoryData(invId);
+  if (!data) throw new Error('Inventory not found');
+  if (data.role !== 'landlord') throw new Error('Only the landlord can email the PDF.');
+  const to = data.tenancy.tenants.filter((t) => !t.removedAt && t.email.trim()).map((t) => ({ name: t.name || t.email, email: t.email.trim() }));
+  if (!to.length) throw new Error('No tenant email addresses on this tenancy.');
+  const user = await me();
+  const locked = data.inventory.status === 'locked';
+  await db.emails.put({
+    id: uuid(),
+    inventoryId: invId,
+    propertyId: data.property.id,
+    exportId,
+    to,
+    cc: user.email ? [{ name: user.name, email: user.email }] : [],
+    subject: `${locked ? 'Signed' : 'Draft'} ${data.inventory.type} inventory: ${data.property.address}`,
+    status: 'pending',
+    createdAt: nowIso(),
+  });
+  localChange();
+  return to.length;
 }
 
 // ---------- Phase 2: sharing with the tenant ----------

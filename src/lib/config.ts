@@ -40,6 +40,9 @@ export function redirectUri(): string {
 // Scopes from the spec. offline_access is also added by MSAL automatically.
 export const SCOPES = ['User.Read', 'Files.ReadWrite.All', 'offline_access'];
 
+/** Asked for separately, only on the landlord's phone, the first time it emails a signed PDF. */
+export const MAIL_SCOPES = ['Mail.Send'];
+
 export const GRAPH_BASE = 'https://graph.microsoft.com/v1.0';
 
 /** Top-level OneDrive folder that holds everything the app writes. */

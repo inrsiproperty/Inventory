@@ -12,17 +12,20 @@ import {
   disputeItem,
   hideEntry,
   moveItem,
+  queuePdfEmail,
   removeItem,
   removeRoom,
   renameRoom,
   setRating,
   updateItem,
 } from '../lib/actions';
+import { requestMailConsent } from '../lib/auth';
 import { db, getSettings, useLive } from '../lib/db';
+import { retryEmailsNeedingConsent } from '../lib/email';
 import { createExport } from '../lib/pdf';
 import { processPhoto } from '../lib/photos';
 import { go } from '../lib/router';
-import { disputeStatus, isRated, ratingSummary, useInventory, type InventoryData, type ItemState } from '../lib/state';
+import { isRated, ratingSummary, resolutionText, useInventory, type DisputeResolution, type InventoryData, type ItemState } from '../lib/state';
 import {
   CLEANLINESS,
   CONDITIONS,
@@ -180,6 +183,48 @@ export function InventoryScreen({ id }: { id: string }) {
   );
 }
 
+/** Landlord: has the PDF been emailed to the tenants? Asks once for permission to send email. */
+function EmailStatus({ inventoryId }: { inventoryId: string }) {
+  const emails = useLive(async () => (await db.emails.where('inventoryId').equals(inventoryId).toArray()).sort((a, b) => b.createdAt.localeCompare(a.createdAt)), [inventoryId], []);
+  if (!emails?.length) return null;
+  const e = emails[0];
+  const names = e.to.map((t) => t.name).join(', ');
+  return (
+    <div className="mt-3 rounded-xl bg-slate-50 dark:bg-slate-800 p-3 text-sm" data-testid="email-status" data-status={e.status}>
+      {e.status === 'sent' && (
+        <p>
+          ✉️ PDF emailed to {names} on {formatDateTime(e.sentAt)}
+          {e.note ? ` (${e.note})` : ''}. You're copied in.
+        </p>
+      )}
+      {e.status === 'pending' && <p>✉️ Waiting to email the PDF to {names}. It sends as soon as you're online.</p>}
+      {e.status === 'needs-consent' && (
+        <>
+          <p className="mb-2">
+            ✉️ Ready to email the signed PDF to {names}. Microsoft needs your permission, once, for the app to send email from your account.
+          </p>
+          <Button
+            kind="primary"
+            data-testid="allow-email"
+            onClick={async () => {
+              await retryEmailsNeedingConsent();
+              await requestMailConsent();
+            }}
+          >
+            Allow emailing
+          </Button>
+        </>
+      )}
+      {e.status === 'failed' && (
+        <>
+          <p className="mb-2 text-red-800 dark:text-red-200">✉️ The email to {names} didn't send: {e.sync?.lastError || 'unknown error'}</p>
+          <Button onClick={() => db.emails.update(e.id, { status: 'pending', sync: undefined })}>Try again</Button>
+        </>
+      )}
+    </div>
+  );
+}
+
 /** Where the inventory is in its life: draft, with the tenant, signed and locked. */
 function StatusCard({ data }: { data: InventoryData }) {
   const inv = data.inventory;
@@ -206,6 +251,7 @@ function StatusCard({ data }: { data: InventoryData }) {
         <p className="text-sm mt-1">When it's ready, send it to your tenant from the property page.</p>
       ) : null}
       {data.property.accessRevoked && <p className="text-sm mt-1 font-semibold text-amber-800 dark:text-amber-200">Your access to this property has ended.</p>}
+      {landlord && <EmailStatus inventoryId={inv.id} />}
       <ul className="mt-3 space-y-1" aria-label="Signatures">
         {data.signers.map((s) => (
           <li key={s.key} className="flex items-center gap-2 text-sm" data-testid="signer">
@@ -219,6 +265,12 @@ function StatusCard({ data }: { data: InventoryData }) {
           </li>
         ))}
       </ul>
+      {data.disputes.length > 0 && (
+        <button className="mt-3 text-sm underline text-blue-800 dark:text-blue-300 min-h-8" onClick={() => go(`/inventory/${inv.id}/issues`)} data-testid="dispute-summary">
+          Disputes: {data.disputes.filter((d) => d.resolution.status !== 'open').length} resolved ·{' '}
+          {data.openDisputes} {landlord ? 'to deal with' : 'waiting for the landlord'}
+        </button>
+      )}
       {!data.locked && !data.property.accessRevoked && (inv.status !== 'draft' || landlord) && (
         <div className="flex gap-2 mt-3">
           {landlord && inv.status === 'draft' && (
@@ -554,6 +606,11 @@ export function ItemScreen({ id, itemId }: { id: string; itemId: string }) {
           </>
         }
       >
+        {data.disputes
+          .filter((d) => d.entry.itemId === itemId && (d.status === 'open' || !landlord))
+          .map((d) => (
+            <DisputeCard key={d.entry.id} data={data} entry={d.entry} resolution={d.resolution} />
+          ))}
         {data.readOnly && (
           <p className="rounded-xl bg-green-50 dark:bg-green-950 border border-green-600 p-3 text-sm mb-3" data-testid="locked-banner">
             🔒 {data.property.accessRevoked ? 'Your access has ended. This is read-only.' : 'Signed and locked. Read-only.'}
@@ -759,6 +816,106 @@ function ThreadEntry({ e, data, hidden }: { e: Entry; data: InventoryData; hidde
         {hidden ? ' · hidden by author' : ''}
         {e.dirty ? ' · waiting to upload' : ''}
       </p>
+    </div>
+  );
+}
+
+/** A tenant's dispute, its outcome, and (for the landlord) a one-tap reclassify. A reply is optional. */
+function DisputeCard({ data, entry, resolution, showWhere }: { data: InventoryData; entry: Entry; resolution: DisputeResolution; showWhere?: boolean }) {
+  const [replying, setReplying] = useState(false);
+  const [text, setText] = useState('');
+  const [err, setErr] = useState<string>();
+  const item = data.items.find((i) => i.id === entry.itemId);
+  const room = data.rooms.find((r) => r.id === entry.roomId);
+  const s = item ? data.states.get(item.id) : undefined;
+  const p = entry.payload as ReviewPayload;
+  const landlord = data.role === 'landlord';
+  const open = resolution.status === 'open';
+  const canAct = landlord && !data.readOnly && !!item;
+  const run = async (f: () => Promise<unknown>) => {
+    setErr(undefined);
+    try {
+      await f();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : 'Something went wrong');
+    }
+  };
+  return (
+    <div className="mb-3" data-testid="dispute-card" data-status={resolution.status}>
+      {showWhere && (
+        <button className="text-sm font-semibold text-blue-800 dark:text-blue-300 underline mb-1" onClick={() => item && go(`/inventory/${data.inventory.id}/item/${item.id}`)}>
+          {[room?.name, item?.name].filter(Boolean).join(' › ') || 'Whole property'}
+        </button>
+      )}
+      <div className={classNames('rounded-xl border-l-4 p-3', open ? 'border-red-700 bg-red-50 dark:bg-red-950' : 'border-green-700 bg-green-50 dark:bg-green-950')}>
+        <p className="text-xs font-semibold uppercase tracking-wide">{open ? (landlord ? 'Tenant says something is not right' : 'Waiting for the landlord') : 'Resolved'}</p>
+        <p className="font-semibold">{p.reason}</p>
+        <p className="text-sm text-slate-600 dark:text-slate-400">
+          {entry.authorName} · {formatDateTime(entry.createdAt)}
+          {resolution.from ? ` · rating then: ${resolution.from}` : item ? ` · rating: ${ratingSummary(item, s)}` : ''}
+        </p>
+        {!!p.photoIds?.length && (
+          <div className="flex gap-2 mt-2">
+            {p.photoIds.map((id) => (
+              <Thumb key={id} photoId={id} className="h-14 w-14 rounded-lg" />
+            ))}
+          </div>
+        )}
+        {!open && (
+          <p className="mt-2 font-semibold text-green-900 dark:text-green-100" data-testid="dispute-outcome">
+            ✓ {resolutionText(resolution, data.role)}
+            {resolution.at ? <span className="font-normal text-sm"> · {formatDateTime(resolution.at)}</span> : null}
+          </p>
+        )}
+        {canAct && item && (
+          <div className="mt-3">
+            {item.category === 'general' ? (
+              <>
+                <p className="text-sm font-semibold mb-1">{open ? 'Reclassify (no reply needed)' : 'Change the rating again'}</p>
+                <div className="grid grid-cols-3 gap-2" role="group" aria-label={`Reclassify ${item.name}`}>
+                  {CONDITIONS.map((c) => (
+                    <Chip
+                      key={c}
+                      selected={s?.rating.condition === c}
+                      tone={c === 'Damaged' || c === 'Missing' ? 'red' : c === 'Poor' ? 'amber' : 'blue'}
+                      onClick={() => run(() => setRating(data.inventory.id, item, { condition: c }))}
+                    >
+                      {c}
+                    </Chip>
+                  ))}
+                </div>
+              </>
+            ) : (
+              <Button kind="primary" onClick={() => go(`/inventory/${data.inventory.id}/item/${item.id}`)}>
+                Update {item.name.toLowerCase()}
+              </Button>
+            )}
+            {replying ? (
+              <div className="flex gap-2 mt-2">
+                <textarea className={inputCls + ' min-h-12'} value={text} onChange={(e) => setText(e.target.value)} placeholder="Reply to the tenant" aria-label="Reply to dispute" />
+                <Button
+                  disabled={!text.trim()}
+                  data-testid="dispute-reply-send"
+                  onClick={() =>
+                    run(async () => {
+                      await addReply(data.inventory.id, text, item.roomId, item.id, entry.id);
+                      setText('');
+                      setReplying(false);
+                    })
+                  }
+                >
+                  Send
+                </Button>
+              </div>
+            ) : (
+              <Button kind="ghost" className="mt-1" onClick={() => setReplying(true)}>
+                {open ? 'Or keep the rating and reply' : 'Add a reply'}
+              </Button>
+            )}
+          </div>
+        )}
+        {err && <p className="text-red-700 text-sm mt-1">{err}</p>}
+      </div>
     </div>
   );
 }
@@ -1020,7 +1177,6 @@ export function IssuesScreen({ id }: { id: string }) {
     const { room, item } = where(e);
     go(item ? `/inventory/${id}/item/${item.id}` : room ? `/inventory/${id}/room/${room.id}` : `/inventory/${id}`);
   };
-  const disputes = data.disputes.filter((d) => (filter === 'open' ? d.status === 'open' : d.status !== 'open'));
   const issues = data.issues.filter((e) => {
     const st = (e.payload as IssuePayload).status;
     return filter === 'open' ? st !== 'fixed' : st === 'fixed';
@@ -1037,38 +1193,38 @@ export function IssuesScreen({ id }: { id: string }) {
             Issues ({data.issues.length})
           </Chip>
         </div>
-        <div className="grid grid-cols-2 gap-2 mb-4">
-          <Chip selected={filter === 'open'} onClick={() => setFilter('open')}>
-            Open
-          </Chip>
-          <Chip selected={filter === 'resolved'} onClick={() => setFilter('resolved')}>
-            {tab === 'disputes' ? 'Answered' : 'Resolved'}
-          </Chip>
-        </div>
+        {tab === 'issues' && (
+          <div className="grid grid-cols-2 gap-2 mb-4">
+            <Chip selected={filter === 'open'} onClick={() => setFilter('open')}>
+              Open
+            </Chip>
+            <Chip selected={filter === 'resolved'} onClick={() => setFilter('resolved')}>
+              Resolved
+            </Chip>
+          </div>
+        )}
         {tab === 'disputes' ? (
           <>
-            {!disputes.length && <Empty>{filter === 'open' ? 'No disputes waiting for an answer.' : 'None yet.'}</Empty>}
-            {disputes.map(({ entry, status }) => {
-              const s = data.states.get(entry.itemId || '');
-              const replies = s?.replies.filter((r) => r.createdAt > entry.createdAt) || [];
-              const st = disputeStatus(entry, s, data.entries, data.property);
+            {(() => {
+              const open = data.disputes.filter((d) => d.resolution.status === 'open');
+              const done = data.disputes.filter((d) => d.resolution.status !== 'open');
               return (
-                <button key={entry.id} className="block w-full text-left mb-3" onClick={() => open(entry)} data-testid="dispute-row">
-                  <p className="text-sm font-semibold text-slate-700 dark:text-slate-300">{where(entry).label}</p>
-                  <div className="rounded-xl border-l-4 border-red-700 bg-red-50 dark:bg-red-950 p-3">
-                    <p className="font-semibold">{(entry.payload as ReviewPayload).reason}</p>
-                    <p className="text-sm text-slate-600 dark:text-slate-400">
-                      {entry.authorName} · {formatDateTime(entry.createdAt)} · {status === 'open' ? (data.role === 'landlord' ? 'needs your reply' : 'waiting for landlord') : st}
-                    </p>
-                    {replies.map((r) => (
-                      <p key={r.id} className="text-sm mt-1 pl-3 border-l-2 border-blue-700">
-                        {r.authorName}: {(r.payload as ReplyPayload).text}
-                      </p>
+                <>
+                  <SectionTitle>{data.role === 'landlord' ? `To deal with (${open.length})` : `Waiting for the landlord (${open.length})`}</SectionTitle>
+                  {!open.length && <Empty>Nothing waiting.</Empty>}
+                  {open.map((d) => (
+                    <DisputeCard key={d.entry.id} data={data} entry={d.entry} resolution={d.resolution} showWhere />
+                  ))}
+                  <SectionTitle>{`Resolved (${done.length})`}</SectionTitle>
+                  {!done.length && <Empty>No resolved disputes yet.</Empty>}
+                  <div data-testid="resolved-disputes">
+                    {done.map((d) => (
+                      <DisputeCard key={d.entry.id} data={data} entry={d.entry} resolution={d.resolution} showWhere />
                     ))}
                   </div>
-                </button>
+                </>
               );
-            })}
+            })()}
           </>
         ) : (
           <>
@@ -1143,6 +1299,7 @@ export function ExportScreen({ id }: { id: string }) {
           It's made on this phone and saved to the inventory's exports folder in OneDrive.
         </p>
         {err && <p className="text-red-700 mb-3">{err}</p>}
+        {data.role === 'landlord' && <EmailStatus inventoryId={id} />}
         {exports && !exports.length && <Empty>No PDFs yet.</Empty>}
         <div className="space-y-3">
           {exports?.map((x) => (
@@ -1156,6 +1313,21 @@ export function ExportScreen({ id }: { id: string }) {
                 <Button onClick={() => share(x.id, x.fileName)}>
                   <Icon name="share" /> Share
                 </Button>
+                {data.role === 'landlord' && (
+                  <Button
+                    onClick={async () => {
+                      try {
+                        const n = await queuePdfEmail(id, x.id);
+                        toast(`Emailing to ${n === 1 ? 'the tenant' : n + ' tenants'}`);
+                      } catch (e) {
+                        setErr(e instanceof Error ? e.message : 'Could not email');
+                      }
+                    }}
+                    data-testid="email-pdf"
+                  >
+                    ✉️ Email
+                  </Button>
+                )}
                 {x.remoteUrl && (
                   <a className="tap inline-flex items-center rounded-xl px-4 font-semibold text-blue-700 dark:text-blue-300" href={x.remoteUrl} target="_blank" rel="noreferrer">
                     OneDrive

@@ -100,6 +100,22 @@ export function SettingsScreen() {
           <p className="text-sm text-slate-600 dark:text-slate-400 mt-2">2560px is about 0.5 to 1.5 MB per photo; every photo is kept under 2 MB.</p>
         </Card>
 
+        <SectionTitle>Emailing tenants</SectionTitle>
+        <Card>
+          <p className="font-semibold mb-2">Email the signed PDF to tenants when an inventory locks</p>
+          <div className="grid grid-cols-2 gap-2">
+            <Chip selected={settings.emailSignedPdf !== false} onClick={() => save({ emailSignedPdf: true })}>
+              On
+            </Chip>
+            <Chip selected={settings.emailSignedPdf === false} onClick={() => save({ emailSignedPdf: false })}>
+              Off
+            </Chip>
+          </div>
+          <p className="text-sm text-slate-600 dark:text-slate-400 mt-2">
+            Sent from your own Microsoft email address, with a copy to you. The first time, Microsoft asks you to allow the app to send email.
+          </p>
+        </Card>
+
         <SectionTitle>Room templates</SectionTitle>
         <TemplatesEditor templates={settings.templates} onSave={(templates) => save({ templates })} />
 

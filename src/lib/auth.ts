@@ -3,7 +3,7 @@ import {
   PublicClientApplication,
   type AccountInfo,
 } from '@azure/msal-browser';
-import { SCOPES, getClientId, redirectUri } from './config';
+import { MAIL_SCOPES, SCOPES, getClientId, redirectUri } from './config';
 
 // Sign-in with the Microsoft identity platform via MSAL.js.
 // "common" authority = personal Microsoft accounts AND work or school accounts.
@@ -51,7 +51,27 @@ export function activeAccount(): AccountInfo | null {
   return pca?.getActiveAccount() ?? null;
 }
 
+/** Microsoft's redirect drops the page's #route; remember it so the app can come back to the same screen. */
+function rememberRoute() {
+  try {
+    if (window.location.hash.startsWith('#/')) sessionStorage.setItem('inventory.returnTo', window.location.hash);
+  } catch {
+    /* ignore */
+  }
+}
+
+export function takeReturnRoute(): string | null {
+  try {
+    const r = sessionStorage.getItem('inventory.returnTo');
+    sessionStorage.removeItem('inventory.returnTo');
+    return r;
+  } catch {
+    return null;
+  }
+}
+
 export async function signIn(): Promise<void> {
+  rememberRoute();
   await initAuth();
   if (!pca) throw new Error('The app has no Microsoft client ID yet.');
   await pca.loginRedirect({ scopes: SCOPES, prompt: 'select_account' });
@@ -69,17 +89,38 @@ export async function signOut(): Promise<void> {
 }
 
 /** Returns an access token, or null if the user needs to sign in again. Never opens a window by itself. */
-export async function getToken(): Promise<string | null> {
+export async function getToken(scopes: string[] = SCOPES): Promise<string | null> {
   await initAuth();
   const account = pca?.getActiveAccount();
   if (!pca || !account) return null;
   try {
-    const r = await pca.acquireTokenSilent({ scopes: SCOPES, account });
+    const r = await pca.acquireTokenSilent({ scopes, account });
     return r.accessToken;
   } catch (e) {
     if (e instanceof InteractionRequiredAuthError) return null;
     // Offline: MSAL can't refresh. Treat as "can't get a token right now".
     console.warn('Silent token failed', e);
     return null;
+  }
+}
+
+/** One-off: ask Microsoft for permission to send email (the landlord approves it once). */
+export async function requestMailConsent(): Promise<void> {
+  await initAuth();
+  if (!pca) return;
+  const account = pca.getActiveAccount() ?? undefined;
+  rememberRoute();
+  await pca.acquireTokenRedirect({ scopes: MAIL_SCOPES, account });
+}
+
+/** A token for sending email, 'consent' if the landlord still has to allow it, or null if it can't be had right now (offline). */
+export async function getMailToken(): Promise<string | 'consent' | null> {
+  await initAuth();
+  const account = pca?.getActiveAccount();
+  if (!pca || !account) return null;
+  try {
+    return (await pca.acquireTokenSilent({ scopes: MAIL_SCOPES, account })).accessToken;
+  } catch (e) {
+    return e instanceof InteractionRequiredAuthError ? 'consent' : null;
   }
 }

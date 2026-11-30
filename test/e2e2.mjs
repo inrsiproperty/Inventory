@@ -289,18 +289,40 @@ try {
   await L.page.goto(APP + '#/');
   const listBadge = await L.page.getByTestId('dispute-badge').first().textContent().catch(() => '');
   await shot(L.page, '06b-landlord-badge');
+  // Landlord reclassifies straight from the disputes list: no reply needed.
   await L.page.goto(APP + `#/inventory/${invId}/issues`);
-  await L.page.getByTestId('dispute-row').first().waitFor();
+  const sinkCard = L.page.getByTestId('dispute-card').filter({ hasText: 'cold tap drips' });
+  await sinkCard.waitFor();
   await shot(L.page, '06c-landlord-disputes-list');
-  await L.page.goto(APP + `#/inventory/${invId}/item/${sink.id}`);
-  await L.page.fill('textarea[aria-label=Reply]', 'Thanks, a plumber is booked for Friday.');
-  await L.page.getByTestId('send-reply').click();
-  await L.page.waitForTimeout(400);
+  const sinkBefore = (await sinkCard.locator('[aria-pressed=true]').allTextContents()).join('').replace('✓', '').trim();
+  const newCond = sinkBefore === 'Poor' ? 'Fair' : 'Poor';
+  await sinkCard.getByRole('button', { name: new RegExp(`^(✓\\s*)?${newCond}$`) }).click();
+  await L.page.waitForFunction(() => [...document.querySelectorAll('[data-testid=dispute-card]')].some((c) => c.getAttribute('data-status') === 'reclassified' && /cold tap/.test(c.textContent || '')), null, { timeout: 10000 });
+  await shot(L.page, '06d-landlord-reclassified');
+  const outcomeL = await L.page.getByTestId('dispute-card').filter({ hasText: 'cold tap drips' }).getByTestId('dispute-outcome').textContent();
+  const repliesOnSink = (await idbAll(L.page, 'entries')).filter((e) => e.itemId === sink.id && e.type === 'reply').length;
   await L.page.goto(APP + `#/inventory/${invId}`);
   await L.page.getByTestId('inventory-status').waitFor();
   await L.page.waitForTimeout(600);
   const badgeAfter = await L.page.getByTestId('dispute-count').count();
-  log(`dispute badge ${badge} (list: ${listBadge}) → ${badgeAfter ? 'still shown' : 'cleared'} after reply`);
+  log(`dispute badge ${badge} (list: ${listBadge}) → ${badgeAfter ? 'still shown' : 'cleared'} after reclassify; outcome: ${outcomeL}`);
+  // The tenant sees it in their resolved list, with what changed.
+  await syncNow(L.page);
+  await syncNow(T.page);
+  await T.page.goto(APP + `#/inventory/${invId}/issues`);
+  await T.page.getByTestId('resolved-disputes').waitFor();
+  const resolvedT = await T.page.getByTestId('resolved-disputes').textContent();
+  await shot(T.page, '06e-tenant-resolved-list');
+  note(
+    'New: landlord reclassifies a disputed item without replying',
+    /changed the rating from .+ to (Poor|Fair)/.test(outcomeL) && repliesOnSink === 0 && badgeAfter === 0,
+    `tenant disputed Sink and taps; the landlord tapped "${newCond}" on the dispute card in the disputes list. The dispute resolved straight away ("${outcomeL.trim().replace(/^✓\s*/, '')}"), no reply was needed (${repliesOnSink} replies), and the red dispute badge cleared`,
+  );
+  note(
+    'New: tenant sees a list of resolved disputes with the outcome',
+    /cold tap drips/.test(resolvedT) && /Landlord changed the rating from .+ to (Poor|Fair)/.test(resolvedT) && /burn mark/.test(resolvedT),
+    `tenant's "Resolved" list shows both disputes with what happened, e.g. "${(resolvedT.match(/Landlord changed the rating from [^·]+/) || [''])[0].trim()}"`,
+  );
 
   // ---------- AC3: tenant can't change ratings, delete anything or see other properties ----------
   await T.page.goto(APP + `#/inventory/${invId}/item/${oven.id}`);
@@ -379,6 +401,18 @@ try {
   await syncNow(L.page);
   await sign(L, invId); // landlord signs last: locks and saves the PDF
   await syncNow(L.page);
+  // Emailing the signed PDF: Microsoft asks the landlord once for permission to send email.
+  await L.page.goto(APP + `#/inventory/${invId}`);
+  await L.page.waitForSelector('[data-testid=email-status][data-status=needs-consent]', { timeout: 30000 });
+  const mailBeforeConsent = drive.mail.length;
+  await shot(L.page, '08a-landlord-allow-email');
+  await Promise.all([L.page.waitForEvent('load'), L.page.getByTestId('allow-email').click()]);
+  // Back from Microsoft on the same screen, and the email goes on the next sync.
+  await L.page.waitForSelector('[data-testid=email-status]', { timeout: 30000 });
+  const backOnInventory = (await L.page.evaluate(() => location.hash)).includes(`/inventory/${invId}`);
+  await L.page.waitForSelector('[data-testid=email-status][data-status=sent]', { timeout: 60000 });
+  const emailStatusText = await L.page.getByTestId('email-status').textContent();
+  await shot(L.page, '08b-landlord-emailed');
   await syncNow(T.page);
   await L.page.goto(APP + `#/inventory/${invId}`);
   await L.page.getByTestId('inventory-status').waitFor();
@@ -415,6 +449,16 @@ try {
     'P2-AC4 After all signatures the inventory is read-only and the signed PDF is in OneDrive',
     /signed and locked/i.test(statusL) && invL.status === 'locked' && invJson.status === 'locked' && invJson.contentHash === invL.contentHash && pdfs.length >= 1 && sigPngs.length >= 3 && lChips === 0 && lCamera === 0 && tReview === 0 && /crack in the bathroom tile/.test(postSignText) && /signed and locked/i.test(statusAfterPostSign) && signersAfterChange.some((s) => /needs to sign again/.test(s)),
     `when the landlord added a note after the tenant signed, the tenant's signature showed "needs to sign again" until they re-signed; after both signed: status "${statusL.trim()}", inventory.json in OneDrive is locked with content fingerprint ${invL.contentHash?.slice(0, 12)}…, the signed PDF is in exports (${pdfs.map((f) => path.basename(f.path)).join(', ')}), ${sigPngs.length} signature images saved; no rating chips, camera, Agree or dispute buttons on either phone; the tenant's post-sign note shows separately and the inventory stays signed and locked`,
+  );
+
+  const mail = drive.mail.at(-1);
+  const att = mail?.attachments?.[0];
+  const signedPdf = pdfs.at(-1).item.content;
+  await fs.writeFile(path.join(outDir, 'emailed.pdf'), att?.bytes || Buffer.alloc(0));
+  note(
+    'New: signed PDF emailed to the tenant',
+    backOnInventory && mailBeforeConsent === 0 && drive.mail.length === 1 && mail.from === 'landlord@example.com' && mail.to.includes('alex.morgan@example.com') && mail.cc.includes('landlord@example.com') && att?.type === 'application/pdf' && att.bytes.slice(0, 5).toString() === '%PDF-' && /signed/i.test(mail.subject),
+    `after locking, the landlord's phone asked once for permission to send email ("Allow emailing"), then sent "${mail?.subject}" from ${mail?.from} to ${mail?.to.join(', ')} (copy to ${mail?.cc.join(', ')}) with ${att?.name} attached (${((att?.bytes.length || 0) / 1024).toFixed(0)} KB, ${att && Buffer.compare(att.bytes, signedPdf) === 0 ? 'identical to the signed PDF in OneDrive' : 'reduced copy'}); app came back to the same screen after Microsoft's permission page (${backOnInventory}) and shows: "${emailStatusText.trim().slice(0, 90)}"`,
   );
 
   // ---------- AC5: removing the tenant stops their access immediately ----------
