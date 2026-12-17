@@ -14,7 +14,7 @@ import path from 'node:path';
 
 const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
 const outDir = path.join(root, 'public', 'gov-docs');
-const UA = 'InventoryApp-GovDocs/1.0 (+https://github.com/inrsiproperty/Inventory)';
+const UA = 'Mozilla/5.0 (compatible; InventoryApp-GovDocs/1.0; +https://github.com/inrsiproperty/Inventory)';
 const OGL = 'Contains public sector information licensed under the Open Government Licence v3.0.';
 
 /**
@@ -68,7 +68,8 @@ const SOURCES = [
 ];
 
 async function get(url, as = 'text') {
-  const r = await fetch(url, { headers: { 'User-Agent': UA, Accept: as === 'json' ? 'application/json' : '*/*' }, redirect: 'follow' });
+  const accept = as === 'json' ? 'application/json' : as === 'bytes' ? 'application/pdf,*/*;q=0.8' : 'text/html,application/xhtml+xml,*/*;q=0.8';
+  const r = await fetch(url, { headers: { 'User-Agent': UA, Accept: accept, 'Accept-Language': 'en-GB,en;q=0.9' }, redirect: 'follow' });
   if (!r.ok) throw new Error(`${r.status} ${url}`);
   return as === 'json' ? r.json() : as === 'bytes' ? Buffer.from(await r.arrayBuffer()) : r.text();
 }
@@ -98,6 +99,15 @@ function chrome() {
     }
   }
   throw new Error('No Chrome to print the HTML guide to PDF');
+}
+
+/** Some sites send nothing to scripts; read the page the way a browser sees it. */
+function dumpDom(url) {
+  try {
+    return execFileSync(chrome(), ['--headless=new', '--disable-gpu', '--no-sandbox', '--virtual-time-budget=15000', '--dump-dom', url], { timeout: 90_000, maxBuffer: 50 * 1024 * 1024 }).toString();
+  } catch (e) {
+    return `ERROR ${e.message}`;
+  }
 }
 
 async function printToPdf(url) {
@@ -131,7 +141,8 @@ async function fetchSource(s, previous) {
   if (!links.length) {
     // gov.scot lists a publication's files on its page and on a /documents/ page.
     for (const url of [s.page, s.page.replace(/\/?$/, '/documents/')]) {
-      const html = await get(url).catch((e) => `ERROR ${e.message}`);
+      let html = await get(url).catch((e) => `ERROR ${e.message}`);
+      if (html.length < 2000) html = dumpDom(url);
       links = pdfLinks(html, url, s.pdf);
       if (links.length) break;
       const t = /<title>([^<]*)/i.exec(html)?.[1]?.trim();
