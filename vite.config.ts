@@ -10,6 +10,12 @@ const base = process.env.BASE_PATH || '/';
 export default defineConfig({
   base,
   plugins: [
+    // The Content-Security-Policy in index.html is for the built app. The dev server needs inline scripts, so drop it there.
+    {
+      name: 'csp-dev-only-off',
+      apply: 'serve',
+      transformIndexHtml: (html: string) => html.replace(/\s*<meta http-equiv="Content-Security-Policy"[^>]*>/, ''),
+    },
     react(),
     tailwindcss(),
     VitePWA({

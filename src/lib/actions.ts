@@ -4,6 +4,7 @@ import { localChange } from './events';
 import * as G from './graph';
 import { inventoryFolderName, photoFileName, propertyFolderName } from './paths';
 import { rootPath, rootTarget } from './root';
+import { lower, revokePerson, tenancyFolderId, writePropertyCopy } from './sharing';
 import { loadInventoryData, type InventoryData } from './state';
 import { buildRoomsAndItems, type RoomChoice } from './templates';
 import type {
@@ -58,6 +59,7 @@ export async function createProperty(input: PropertyInput): Promise<string> {
     ...input,
     createdAt: nowIso(),
     role: 'landlord',
+    sharingV2: true,
     landlordId: user.id,
     landlordName: user.name,
     landlordEmail: user.email,
@@ -100,11 +102,11 @@ export async function updateTenancy(id: string, input: Partial<TenancyInput>) {
     // Keep invite details for tenants that stay; anyone taken off who had access loses it.
     const keep = new Map(t.tenants.map((x) => [x.email.trim().toLowerCase(), x]));
     input = { ...input, tenants: input.tenants.map((x) => ({ ...keep.get(x.email.trim().toLowerCase()), ...x })) };
-    const gone = t.tenants.filter((x) => x.invitedAt && !x.removedAt && !input.tenants!.some((y) => y.email.trim().toLowerCase() === x.email.trim().toLowerCase()));
+    const gone = t.tenants.filter((x) => x.email.trim() && !input.tenants!.some((y) => lower(y.email) === lower(x.email)));
     const p = await db.properties.get(t.propertyId);
-    if (gone.length && p) {
-      needOnline('take a tenant who has access off the tenancy');
-      await revokeTenants(p, gone.map((x) => x.email));
+    if (gone.length && p?.folderId) {
+      needOnline('take a tenant off the tenancy');
+      for (const x of gone) await revokePerson(p, t, x.email, { deleteIssued: true });
     }
   }
   await db.tenancies.update(id, { ...input, dirty: 1 });
@@ -507,11 +509,24 @@ export async function queuePdfEmail(invId: string, exportId: string): Promise<nu
 
 // ---------- Phase 2: sharing with the tenant ----------
 
-export function joinLink(p: Pick<Property, 'driveId' | 'folderId'>) {
-  return `${redirectUri()}#/join/${encodeURIComponent(p.driveId || '')}/${encodeURIComponent(p.folderId || '')}`;
+/** The link a tenant opens. It points at their tenancy folder (the only part of the property shared with them). */
+export function joinLink(p: Pick<Property, 'driveId'>, tenancyFolder: string) {
+  return `${redirectUri()}#/join/${encodeURIComponent(p.driveId || '')}/${encodeURIComponent(tenancyFolder)}`;
 }
 
-/** Shares the property folder with the tenancy's tenants (write access, sign-in required) and starts the 7-day review. */
+/** Landlord: the tenant link for a tenancy, if it has been shared. */
+export async function tenancyLink(tenancyId: string): Promise<string | null> {
+  const t = await db.tenancies.get(tenancyId);
+  const p = t && (await db.properties.get(t.propertyId));
+  if (!t || !p?.driveId) return null;
+  const fid = t.folderId || (navigator.onLine && p.folderId ? await tenancyFolderId(p, t) : null);
+  return fid ? joinLink(p, fid) : null;
+}
+
+/**
+ * Shares this tenancy's folder (not the whole property) with its tenants: edit access, Microsoft sign-in
+ * required. Tenants of other tenancies, past or future, can't see it. Starts the 7-day review.
+ */
 export async function sendToTenant(tenancyId: string, inventoryId: string): Promise<string> {
   const user = await me();
   const t = await db.tenancies.get(tenancyId);
@@ -524,15 +539,18 @@ export async function sendToTenant(tenancyId: string, inventoryId: string): Prom
   const targets = t.tenants.filter((x) => !x.removedAt);
   const missing = targets.filter((x) => !x.email.trim());
   if (!targets.length || missing.length) throw new Error('Add an email address for every tenant first (Edit tenancy).');
-  const link = joinLink(p);
+  const folderId = await tenancyFolderId(p, t);
+  if (!folderId) throw new Error('This tenancy has not reached OneDrive yet. Wait for "All saved to OneDrive", then try again.');
+  await writePropertyCopy(p, folderId);
+  const link = joinLink(p, folderId);
   const message =
     `${user.name} has shared the inventory for ${p.address}, ${p.postcode} with you. ` +
     `Open it in Inventory App to review each item, add photos and sign: ${link} ` +
-    `Sign in with this email address. A free Microsoft account is fine.`;
-  const perms = await G.invite(p.driveId, p.folderId, targets.map((x) => x.email.trim()), message);
+    `Sign in with this email address. Gmail and other addresses work too.`;
+  const perms = await G.invite(p.driveId, folderId, targets.map((x) => x.email.trim()), message);
   const tenants = t.tenants.map((x) => {
     if (x.removedAt) return x;
-    const ids = perms.filter((pm) => G.permissionEmails(pm).includes(x.email.trim().toLowerCase())).map((pm) => pm.id);
+    const ids = perms.filter((pm) => G.permissionEmails(pm).includes(lower(x.email))).map((pm) => pm.id);
     return { ...x, invitedAt: nowIso(), permissionIds: [...new Set([...(x.permissionIds || []), ...ids])] };
   });
   await db.tenancies.update(tenancyId, { tenants, dirty: 1 });
@@ -550,25 +568,23 @@ export async function sendToTenant(tenancyId: string, inventoryId: string): Prom
   return link;
 }
 
-/** Removes a tenant's access to the property folder in OneDrive. Takes effect immediately. */
+/** Removes a tenant's access (their tenancy folder and their documents folder). Takes effect immediately. */
 export async function removeTenantAccess(tenancyId: string, email: string) {
   const t = await db.tenancies.get(tenancyId);
   if (!t) throw new Error('Tenancy not found');
   const p = await db.properties.get(t.propertyId);
   if (!p?.driveId || !p.folderId) throw new Error('This property has not reached OneDrive yet.');
   await assertLandlord(p.id);
-  const lower = email.trim().toLowerCase();
-  const tenant = t.tenants.find((x) => x.email.trim().toLowerCase() === lower);
-  const perms = await G.listPermissions(p.driveId, p.folderId);
-  const targets = perms.filter((pm) => (tenant?.permissionIds || []).includes(pm.id) || G.permissionEmails(pm).includes(lower));
-  for (const pm of targets) await G.deletePermission(p.driveId, p.folderId, pm.id);
-  const tenants = t.tenants.map((x) => (x.email.trim().toLowerCase() === lower ? { ...x, removedAt: nowIso() } : x));
+  if (!navigator.onLine) throw new Error('You need a connection to remove access, because it changes OneDrive.');
+  await revokePerson(p, t, email);
+  const e = lower(email);
+  const tenants = t.tenants.map((x) => (lower(x.email) === e ? { ...x, removedAt: nowIso() } : x));
   await db.tenancies.update(tenancyId, { tenants, dirty: 1 });
   localChange();
-  return targets.length;
+  return 1;
 }
 
-/** Tenant: open a property folder shared through an invite link. */
+/** Tenant: open a tenancy folder shared through an invite link (or, for older links, a whole property folder). */
 export async function joinProperty(driveId: string, folderId: string): Promise<string> {
   const user = await me();
   let folder: G.DriveItem;
@@ -581,9 +597,12 @@ export async function joinProperty(driveId: string, folderId: string): Promise<s
       );
     throw e;
   }
-  const blob = await G.downloadByPath({ kind: 'folder', driveId, folderId }, 'property.json');
+  const target: G.DriveTarget = { kind: 'folder', driveId, folderId };
+  const blob = await G.downloadByPath(target, 'property.json');
   if (!blob) throw new Error('That link is not an Inventory App property.');
   const remote = JSON.parse(await blob.text()) as Property;
+  const tBlob = await G.downloadByPath(target, 'tenancy.json').catch(() => null);
+  const tenancy = tBlob ? (JSON.parse(await tBlob.text()) as Tenancy) : undefined;
   const existing = await db.properties.get(remote.id);
   if (existing && existing.role !== 'tenant') return existing.id; // the landlord opened their own link
   await db.properties.put({
@@ -591,12 +610,14 @@ export async function joinProperty(driveId: string, folderId: string): Promise<s
     role: 'tenant',
     driveId,
     folderId,
+    shareTenancyId: tenancy?.id,
     folderName: remote.folderName || folder.name,
     landlordDriveUserId: folder.createdBy?.user?.id,
     accessRevoked: false,
     deltaLink: undefined,
     dirty: 0,
   });
+  if (tenancy) await db.tenancies.put({ ...tenancy, dirty: 0 });
   localChange();
   return remote.id;
 }
@@ -652,14 +673,6 @@ async function purgeTenancy(tenancyId: string) {
   await db.tenancies.delete(tenancyId);
 }
 
-/** Revoke OneDrive access for these tenants (no-op for anyone never invited). */
-async function revokeTenants(p: Property, emails: string[]) {
-  if (!p.driveId || !p.folderId || !emails.length) return;
-  const lower = emails.map((e) => e.trim().toLowerCase());
-  const perms = await G.listPermissions(p.driveId, p.folderId);
-  for (const pm of perms) if (G.permissionEmails(pm).some((e) => lower.includes(e))) await G.deletePermission(p.driveId, p.folderId, pm.id);
-}
-
 /** Delete a tenant from a tenancy: removes their OneDrive access and their name from the tenancy. */
 export async function deleteTenant(tenancyId: string, email: string) {
   const t = await db.tenancies.get(tenancyId);
@@ -667,13 +680,16 @@ export async function deleteTenant(tenancyId: string, email: string) {
   const p = await db.properties.get(t.propertyId);
   if (!p) throw new Error('Property not found');
   await assertLandlord(p.id);
-  const lower = email.trim().toLowerCase();
-  const tenant = t.tenants.find((x) => x.email.trim().toLowerCase() === lower);
-  if (tenant?.invitedAt && !tenant.removedAt) {
-    needOnline('delete a tenant who has access');
-    await revokeTenants(p, [email]);
+  const lowerEmail = lower(email);
+  if (p.folderId && email.trim()) {
+    needOnline('delete a tenant');
+    await revokePerson(p, t, email, { deleteIssued: true });
   }
-  await db.tenancies.update(tenancyId, { tenants: t.tenants.filter((x) => x.email.trim().toLowerCase() !== lower), dirty: 1 });
+  // Documents issued to just this person are no longer issued to anyone on this tenancy.
+  for (const d of await db.documents.where('propertyId').equals(p.id).toArray())
+    if (d.issue?.some((r) => r.tenancyId === t.id && r.email === lowerEmail))
+      await db.documents.update(d.id, { issue: d.issue.filter((r) => !(r.tenancyId === t.id && r.email === lowerEmail)), dirty: 1, sync: undefined });
+  await db.tenancies.update(tenancyId, { tenants: t.tenants.filter((x) => lower(x.email) !== lowerEmail), dirty: 1 });
   localChange();
 }
 
@@ -686,8 +702,15 @@ export async function deleteTenancy(tenancyId: string) {
   await assertLandlord(p.id);
   if (p.folderId) {
     needOnline('delete a tenancy');
-    await revokeTenants(p, t.tenants.filter((x) => x.invitedAt && !x.removedAt).map((x) => x.email));
+    for (const x of t.tenants) if (x.email.trim()) await revokePerson(p, t, x.email, { deleteIssued: true });
     await G.deleteByPath({ kind: 'folder', driveId: p.driveId!, folderId: p.folderId }, `tenancies/${t.id}`);
+    await G.deleteByPath({ kind: 'folder', driveId: p.driveId!, folderId: p.folderId }, `issued/${t.id}`);
+    await G.deleteByPath({ kind: 'folder', driveId: p.driveId!, folderId: p.folderId }, `records/${t.id}`);
+  }
+  // Documents that belonged to it (its tenancy agreement) go too; other documents just stop being issued to it.
+  for (const d of await db.documents.where('propertyId').equals(p.id).toArray()) {
+    if (d.tenancyId === t.id) await db.documents.update(d.id, { deleted: 1, dirty: 1, sync: undefined });
+    else if (d.issue?.some((r) => r.tenancyId === t.id)) await db.documents.update(d.id, { issue: d.issue.filter((r) => r.tenancyId !== t.id), dirty: 1, sync: undefined });
   }
   await purgeTenancy(tenancyId);
   localChange();

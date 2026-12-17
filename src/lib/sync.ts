@@ -3,6 +3,7 @@ import { applyStructureOp, lockIfComplete } from './actions';
 import { activeAccount, authConfigured, getToken } from './auth';
 import { forgetRootPointerCheck, rootPath, rootTarget } from './root';
 import { DOC_META_RE, RECEIPT_RE, docBlob, docFileName, docPlace, receiptFileName } from './documents';
+import { migrateSharing, noteTamper, pullMyDocs, pushIssued, sharedTenancies, writePropertyCopy } from './sharing';
 import { currentUser, db, forRemote, getSettings } from './db';
 import { pushEmails } from './email';
 import { bus } from './events';
@@ -116,6 +117,18 @@ function target(p: Property): G.DriveTarget {
   return { kind: 'folder', driveId: p.driveId, folderId: p.folderId };
 }
 
+/**
+ * Where a path (written relative to the property folder) is for this phone. A tenant only has their
+ * tenancy folder, so "tenancies/{id}/…" becomes "…" inside it.
+ */
+function at(p: Property, rel: string): [G.DriveTarget, string] {
+  if (p.role === 'tenant' && p.shareTenancyId) {
+    const pre = `tenancies/${p.shareTenancyId}/`;
+    if (rel.startsWith(pre)) rel = rel.slice(pre.length);
+  }
+  return [target(p), rel];
+}
+
 async function rememberRemote(item: G.DriveItem, propertyId: string) {
   if (item?.id) await db.remoteFiles.put({ id: item.id, eTag: item.eTag || '', name: item.name, propertyId });
 }
@@ -179,6 +192,8 @@ async function pushProperties() {
         if (!p.landlordDriveUserId && item.createdBy?.user?.id) await db.properties.update(p.id, { landlordDriveUserId: item.createdBy.user.id });
       }
       await rememberRemote(item, p.id);
+      // Tenants read the property from a copy in their own tenancy folder.
+      for (const t of sharedTenancies(await db.tenancies.where('propertyId').equals(p.id).toArray())) if (t.folderId) await writePropertyCopy(p, t.folderId);
       const cur = await db.properties.get(p.id);
       if (cur && serProperty(cur) === body) await db.properties.update(p.id, { dirty: 0, sync: undefined });
     } catch (e) {
@@ -197,6 +212,7 @@ async function pushTenancies() {
     try {
       const item = await G.upload(target(p), `${tenancyDir(t)}/tenancy.json`, body);
       await rememberRemote(item, p.id);
+      if (item.parentReference?.id && item.parentReference.id !== t.folderId) await db.tenancies.update(t.id, { folderId: item.parentReference.id });
       const cur = await db.tenancies.get(t.id);
       if (cur && serTenancy(cur) === body) await db.tenancies.update(t.id, { dirty: 0, sync: undefined });
     } catch (e) {
@@ -258,7 +274,7 @@ async function pushPhotos() {
     try {
       let item: G.DriveItem | null;
       try {
-        item = await G.upload(target(p), rel, full.blob, {
+        item = await G.upload(...at(p, rel), full.blob, {
           contentType: 'image/jpeg',
           conflict: 'fail',
           resumeUrl: ph.sync?.uploadUrl,
@@ -267,7 +283,7 @@ async function pushPhotos() {
       } catch (e) {
         // Already there from an earlier attempt that lost its reply: confirm and carry on.
         if (!(e instanceof G.GraphError && e.status === 409)) throw e;
-        item = await G.getItem(target(p), rel);
+        item = await G.getItem(...at(p, rel));
         if (!item || item.size !== full.blob.size) throw e;
       }
       await rememberRemote(item, p.id);
@@ -297,10 +313,10 @@ async function pushFiles() {
     try {
       let item: G.DriveItem | null;
       try {
-        item = await G.upload(target(p), rel, blob.blob, { contentType: f.contentType, conflict: 'fail' });
+        item = await G.upload(...at(p, rel), blob.blob, { contentType: f.contentType, conflict: 'fail' });
       } catch (e) {
         if (!(e instanceof G.GraphError && e.status === 409)) throw e;
-        item = await G.getItem(target(p), rel);
+        item = await G.getItem(...at(p, rel));
       }
       if (item) await rememberRemote(item, p.id);
       await db.files.update(f.id, { uploadStatus: 'uploaded', sync: undefined });
@@ -328,10 +344,10 @@ async function pushEntries() {
       let item: G.DriveItem | null;
       try {
         // Entries are write-once: never overwrite.
-        item = await G.upload(target(p), rel, serEntry(e), { conflict: 'fail' });
+        item = await G.upload(...at(p, rel), serEntry(e), { conflict: 'fail' });
       } catch (err) {
         if (!(err instanceof G.GraphError && err.status === 409)) throw err;
-        item = await G.getItem(target(p), rel);
+        item = await G.getItem(...at(p, rel));
       }
       if (item) await rememberRemote(item, p.id);
       await db.entries.update(e.id, { dirty: 0, sync: undefined });
@@ -350,13 +366,16 @@ async function pushExports() {
     const pdf = await db.blobs.get(`${x.id}:pdf`);
     if (!p?.folderId || !inv || !pdf || p.accessRevoked) continue;
     try {
-      const item = await G.upload(target(p), `${inventoryDir(inv)}/${x.fileName}`, pdf.blob, {
+      const item = await G.upload(...at(p, `${inventoryDir(inv)}/${x.fileName}`), pdf.blob, {
         contentType: 'application/pdf',
         conflict: 'replace',
         resumeUrl: x.sync?.uploadUrl,
         onSession: (url) => db.exports.update(x.id, { sync: { ...(x.sync || { attempts: 0, nextTryAt: 0 }), uploadUrl: url } }).then(() => undefined),
       });
       await rememberRemote(item, p.id);
+      // Tenants can edit the tenancy folder, so the landlord also keeps a copy of each signed PDF where only they can reach it.
+      if ((p.role || 'landlord') === 'landlord' && inv.status === 'locked')
+        await G.upload(target(p), `records/${inv.tenancyId}/${x.fileName.split('/').pop()}`, pdf.blob, { contentType: 'application/pdf', conflict: 'replace' });
       await db.exports.update(x.id, { uploadStatus: 'uploaded', remoteUrl: item.webUrl, sync: undefined });
     } catch (e) {
       if (isFatal(e)) throw e;
@@ -371,7 +390,7 @@ async function pushExports() {
 
 const serDoc = (d: PropertyDocument) => JSON.stringify(forRemote(d), null, 2);
 
-async function removeDocFiles(p: Property, d: PropertyDocument, where: 'shared' | 'private') {
+async function removeDocFiles(p: Property, d: PropertyDocument, where: 'library' | 'shared' | 'private') {
   const { t, dir } = await docPlace(p, where);
   for (const name of [d.storedName, docFileName(d)]) {
     const it = await G.getItem(t, `${dir}/${name}`);
@@ -388,27 +407,29 @@ async function pushDocuments() {
     if (!p?.folderId || p.role === 'tenant') continue;
     try {
       if (d.deleted) {
-        if (d.location) await removeDocFiles(p, d, d.location);
+        if (d.location && d.location !== 'issued') await removeDocFiles(p, d, d.location);
         await db.blobs.delete(`${d.id}:doc`);
         await db.documents.delete(d.id);
         continue;
       }
-      const want = d.shared ? 'shared' : 'private';
+      // Every document lives in the landlord's library (the property folder, never shared).
+      // Tenants get copies through pushIssued.
+      const want = 'library' as const;
       const { t, dir } = await docPlace(p, want);
-      if (d.location !== want) {
+      if (d.location !== 'library' && d.location !== 'shared') {
         const blob = await docBlob(p, d);
         if (!blob) throw new Error('The file is not on this phone or in OneDrive');
         const item = await G.upload(t, `${dir}/${d.storedName}`, blob, { contentType: d.contentType });
-        if (want === 'shared') await rememberRemote(item, p.id);
-        if (d.location) await removeDocFiles(p, d, d.location);
+        await rememberRemote(item, p.id);
+        if (d.location === 'private') await removeDocFiles(p, d, 'private');
         await db.documents.update(d.id, { location: want });
-      }
+      } else if (d.location === 'shared') await db.documents.update(d.id, { location: want });
       const cur = (await db.documents.get(d.id))!;
       const body = serDoc(cur);
       const meta = await G.upload(t, `${dir}/${docFileName(cur)}`, body);
       await rememberRemote(meta, p.id);
       const after = await db.documents.get(d.id);
-      if (after && serDoc(after) === body && after.location === want && !after.deleted) await db.documents.update(d.id, { dirty: 0, sync: undefined });
+      if (after && serDoc(after) === body && !after.deleted) await db.documents.update(d.id, { dirty: 0, sync: undefined });
     } catch (e) {
       if (isFatal(e)) throw e;
       await db.documents.update(d.id, { sync: failed(d.sync, e) });
@@ -422,7 +443,8 @@ async function pushReceipts() {
     const p = await db.properties.get(r.propertyId);
     if (!p?.folderId || p.accessRevoked) continue;
     try {
-      const item = await G.upload(target(p), `${SHARED_DOCS_DIR}/receipts/${receiptFileName(r)}`, JSON.stringify(forRemote(r), null, 2));
+      const rel = p.shareTenancyId ? `tenancies/${p.shareTenancyId}/receipts/${receiptFileName(r)}` : `${SHARED_DOCS_DIR}/receipts/${receiptFileName(r)}`;
+      const item = await G.upload(...at(p, rel), JSON.stringify(forRemote(r), null, 2));
       await rememberRemote(item, p.id);
       await db.receipts.update(r.id, { dirty: 0, sync: undefined });
     } catch (e) {
@@ -579,6 +601,25 @@ function byLandlord(f: G.DriveItem, p: Property) {
   return !by || !p.landlordDriveUserId || by.toLowerCase() === p.landlordDriveUserId.toLowerCase();
 }
 
+/** Tenant: after the landlord moves sharing to tenancy folders, find ours from a tenancy.json we saw before. */
+async function findMyTenancyFolder(p: Property): Promise<boolean> {
+  const known = (await db.remoteFiles.where('propertyId').equals(p.id).toArray()).filter((f) => f.name === 'tenancy.json');
+  for (const k of known) {
+    try {
+      const it = await G.getItemById(p.driveId!, k.id);
+      const folderId = it.parentReference?.id;
+      if (!folderId) continue;
+      const t = JSON.parse(await (await G.downloadById(p.driveId!, k.id, it['@microsoft.graph.downloadUrl'])).text()) as Tenancy;
+      await db.properties.update(p.id, { folderId, shareTenancyId: t.id, deltaLink: undefined, accessRevoked: false });
+      return true;
+    } catch (e) {
+      if (e instanceof G.GraphError && (e.status === 403 || e.status === 404)) continue;
+      throw e;
+    }
+  }
+  return false;
+}
+
 async function pullProperty(p: Property) {
   if (!p.driveId || !p.folderId) return;
   if (p.role === 'tenant') {
@@ -588,6 +629,9 @@ async function pullProperty(p: Property) {
       if (p.accessRevoked) await db.properties.update(p.id, { accessRevoked: false });
     } catch (e) {
       if (e instanceof G.GraphError && (e.status === 403 || e.status === 404)) {
+        // The landlord may have moved us from the whole property to our own tenancy folder.
+        const moved = !p.shareTenancyId && (await findMyTenancyFolder(p));
+        if (moved) return pullProperty((await db.properties.get(p.id))!);
         await db.properties.update(p.id, { accessRevoked: true });
         return;
       }
@@ -596,7 +640,6 @@ async function pullProperty(p: Property) {
   }
   let items: G.DriveItem[];
   let deltaLink: string | undefined;
-  let fullListing = false; // a full listing (not delta) can't report deletions, so compare instead
   try {
     const res = await G.delta(p.driveId, p.folderId, p.deltaLink);
     items = res.items;
@@ -608,7 +651,6 @@ async function pullProperty(p: Property) {
       deltaLink = res.deltaLink;
     } else if (e instanceof G.GraphError && [400, 403, 405, 501].includes(e.status)) {
       items = await walkTree(p.driveId, p.folderId); // delta not offered here
-      fullListing = true;
     } else throw e;
   }
 
@@ -624,12 +666,7 @@ async function pullProperty(p: Property) {
       const docId = DOC_META_RE.exec(known.name)![1];
       const d = await db.documents.get(docId);
       if (!d) continue;
-      if (p.role === 'tenant') {
-        // The landlord deleted it or stopped sharing it.
-        await db.blobs.delete(`${docId}:doc`);
-        await db.documents.delete(docId);
-        for (const r of await db.receipts.where('docId').equals(docId).toArray()) await db.receipts.delete(r.id);
-      } else if (d.location === 'shared' && !d.deleted) {
+      if (p.role !== 'tenant' && (d.location === 'library' || d.location === 'shared') && !d.deleted) {
         // Removed in OneDrive directly: put it back.
         await db.documents.update(docId, { location: undefined, dirty: 1, sync: undefined });
       }
@@ -637,6 +674,23 @@ async function pullProperty(p: Property) {
       const photoId = known.name.slice(-40, -4);
       const ph = await db.photos.get(photoId);
       if (ph && (await db.blobs.get(`${photoId}:full`))) await db.photos.update(photoId, { uploadStatus: 'pending' });
+      else if (ph && p.role !== 'tenant') await noteTamper(p.id, { id: d.id, name: known.name, kind: 'deleted' });
+    } else if (/\.(pdf|png)$/i.test(known.name) && p.role !== 'tenant') {
+      // A signed PDF or signature image this phone uploaded has gone.
+      const stillOurs = (await db.exports.toArray()).some((x) => x.propertyId === p.id && x.fileName.endsWith(known.name)) || (await db.files.toArray()).some((x) => x.propertyId === p.id && x.relPath.endsWith(known.name));
+      if (stillOurs) await noteTamper(p.id, { id: d.id, name: known.name, kind: 'deleted' });
+    }
+  }
+
+  // Landlord: files the landlord made that someone else has since changed, or files that don't belong.
+  if (p.role !== 'tenant' && p.landlordDriveUserId) {
+    const me = p.landlordDriveUserId.toLowerCase();
+    for (const f of items) {
+      if (!f.file || f.deleted || f.name.endsWith('.json')) continue;
+      const made = f.createdBy?.user?.id?.toLowerCase();
+      const changed = f.lastModifiedBy?.user?.id?.toLowerCase();
+      if (made === me && changed && changed !== me) await noteTamper(p.id, { id: f.id, name: f.name, kind: 'changed', by: f.lastModifiedBy?.user?.email || f.lastModifiedBy?.user?.displayName });
+      else if (made && made !== me && !/\.(jpe?g|png)$/i.test(f.name)) await noteTamper(p.id, { id: f.id, name: f.name, kind: 'unexpected', by: f.createdBy?.user?.email || f.createdBy?.user?.displayName });
     }
   }
 
@@ -658,7 +712,8 @@ async function pullProperty(p: Property) {
   const handle = async (f: G.DriveItem) => {
     const url = f['@microsoft.graph.downloadUrl'];
     // property.json, tenancy.json and inventory.json are only ever written by the landlord.
-    if (rank(f.name) < 3 && !byLandlord(f, p)) {
+    // property.json only counts in the folder this phone syncs (the copies in tenancy folders are for tenants).
+    if ((rank(f.name) < 3 && !byLandlord(f, p)) || (f.name === 'property.json' && f.parentReference?.id && f.parentReference.id !== p.folderId)) {
       await rememberRemote(f, p.id);
       return;
     }
@@ -694,8 +749,8 @@ async function pullProperty(p: Property) {
     } else if (ENTRY_FILE_RE.test(f.name)) {
       await ingestEntry(await readJson<Entry>(driveId, f.id, url), f, (await db.properties.get(p.id)) || p);
     } else if (DOC_META_RE.test(f.name)) {
-      // Documents are only ever shared by the landlord.
-      if (byLandlord(f, p)) await ingestDoc(await readJson<PropertyDocument>(driveId, f.id, url), (await db.properties.get(p.id)) || p, 'shared');
+      // The landlord's library (other landlord phones). Tenants get documents from their own folder instead.
+      if (p.role !== 'tenant' && byLandlord(f, p)) await ingestDoc(await readJson<PropertyDocument>(driveId, f.id, url), (await db.properties.get(p.id)) || p, 'shared');
     } else if (RECEIPT_RE.test(f.name)) {
       const r = await readJson<DocReceipt>(driveId, f.id, url);
       const by = f.createdBy?.user?.id;
@@ -713,15 +768,6 @@ async function pullProperty(p: Property) {
     handle,
   );
   if (deltaLink) await db.properties.update(p.id, { deltaLink });
-  if (fullListing && p.role === 'tenant') {
-    // Documents the landlord deleted or stopped sharing.
-    const present = new Set(items.filter((i) => !i.deleted && DOC_META_RE.test(i.name)).map((i) => DOC_META_RE.exec(i.name)![1]));
-    for (const d of await db.documents.where('propertyId').equals(p.id).toArray())
-      if (!present.has(d.id)) {
-        await db.blobs.delete(`${d.id}:doc`);
-        await db.documents.delete(d.id);
-      }
-  }
 }
 
 async function fetchMissingFiles() {
@@ -730,7 +776,7 @@ async function fetchMissingFiles() {
     const p = await db.properties.get(f.propertyId);
     const inv = await db.inventories.get(f.inventoryId);
     if (!p?.folderId || !inv || p.accessRevoked) continue;
-    const blob = await G.downloadByPath(target(p), `${inventoryDir(inv)}/${f.relPath}`).catch((e) => {
+    const blob = await G.downloadByPath(...at(p, `${inventoryDir(inv)}/${f.relPath}`)).catch((e) => {
       if (isFatal(e)) throw e;
       return null;
     });
@@ -746,7 +792,7 @@ async function fetchMissingThumbs() {
     const p = await db.properties.get(ph.propertyId);
     const inv = await db.inventories.get(ph.inventoryId);
     if (!p?.folderId || !inv || p.accessRevoked) return;
-    const blob = await G.downloadByPath(target(p), `${inventoryDir(inv)}/${ph.fileName}`);
+    const blob = await G.downloadByPath(...at(p, `${inventoryDir(inv)}/${ph.fileName}`));
     if (!blob) return;
     await db.blobs.put({ key: `${ph.id}:thumb`, blob: await makeThumb(blob) });
     await db.photos.update(ph.id, { hasThumb: 1 });
@@ -758,6 +804,8 @@ async function pullAll() {
   const props = (await db.properties.toArray()).filter((p) => p.folderId);
   for (const p of props) await pullProperty(p);
   for (const p of props) if ((p.role || 'landlord') === 'landlord') await pullPrivateDocs(p);
+  const me = await currentUser();
+  for (const p of props) if (p.role === 'tenant' && me) await pullMyDocs((await db.properties.get(p.id))!, me.email, isFatal);
   await fetchMissingThumbs();
   await fetchMissingFiles();
   // Landlord's phone: lock anything every party has now signed.
@@ -818,12 +866,16 @@ async function cycle() {
     await pushExports();
     await pushDocuments();
     await pushReceipts();
+    for (const p of await db.properties.toArray()) await migrateSharing(p);
     await pullAll();
     // Anything created while we were pulling (including a lock and its signed PDF).
     await pushInventories();
     await pushEntries();
     await pushExports();
     await pushDocuments();
+    // Copies of issued documents into each tenant's own folder.
+    for (const p of await db.properties.toArray()) await pushIssued(p, isFatal);
+    await pushTenancies();
     // Email the signed PDF to tenants (landlord's phone, once Microsoft has allowed it).
     await pushEmails(isFatal);
     await refreshCounts();

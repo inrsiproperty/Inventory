@@ -144,9 +144,28 @@ export function forRemote<T extends object>(rec: T, extra: string[] = []): Parti
     'location',
     'hasBlob',
     'deleted',
+    'shareTenancyId',
+    'sharingV2',
+    'fileItemId',
+    'fileDriveId',
     ...extra,
   ]);
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(rec)) if (!drop.has(k)) out[k] = v;
   return out as Partial<T>;
+}
+
+/** Everything this app keeps on the phone (for "Sign out and remove data from this phone"). */
+export async function wipeLocalData() {
+  const tables = [
+    db.properties, db.tenancies, db.inventories, db.rooms, db.items, db.entries, db.photos, db.blobs,
+    db.participants, db.exports, db.settings, db.kv, db.remoteFiles, db.files, db.emails, db.documents, db.receipts,
+  ] as Table<unknown, string>[];
+  for (const t of tables) await t.clear();
+  try {
+    for (const k of Object.keys(localStorage)) if (k.startsWith('inventory.')) localStorage.removeItem(k);
+    sessionStorage.clear();
+  } catch {
+    /* ignore */
+  }
 }

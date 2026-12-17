@@ -87,6 +87,13 @@ export async function describeRoot(): Promise<string> {
  */
 export async function moveRootTo(driveId: string, parentId: string): Promise<RootLocation> {
   if (!navigator.onLine) throw new Error('You need a connection to move the OneDrive folder.');
+  // Never put everything inside a folder that is shared: everyone it's shared with would see every property.
+  let check: G.DriveItem | null = await G.getItemById(driveId, parentId);
+  while (check) {
+    if (check.shared && check.parentReference?.id)
+      throw new Error(`"${check.name}" is shared with other people, so they would see all your properties. Pick a folder that isn't shared.`);
+    check = check.parentReference?.id ? await G.getItemById(driveId, check.parentReference.id) : null;
+  }
   const cur = await currentRootItem();
   let item: G.DriveItem;
   if (cur) {

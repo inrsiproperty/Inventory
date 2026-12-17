@@ -5,7 +5,9 @@ import type { RootLocation } from '../lib/root';
 import { Button, Card, Chip, Field, Header, Screen, SectionTitle, inputCls } from '../components/ui';
 import { signIn, signOut } from '../lib/auth';
 import { clientIdIsBakedIn, getClientId, redirectUri } from '../lib/config';
-import { currentUser, db, getKV, readSettings, useLive } from '../lib/db';
+import { currentUser, db, getKV, readSettings, useLive, wipeLocalData } from '../lib/db';
+import { ConfirmDeleteSheet } from '../components/ConfirmDelete';
+import { countPending } from '../lib/sync';
 import { localChange } from '../lib/events';
 import { resyncFromOneDrive, syncNow, useSyncStatus } from '../lib/sync';
 import { DEFAULT_TEMPLATES } from '../lib/templates';
@@ -32,6 +34,7 @@ export function SettingsScreen() {
     return !props.length || props.some((p) => (p.role || 'landlord') === 'landlord');
   }, []);
   const [picking, setPicking] = useState(false);
+  const [wiping, setWiping] = useState<number | null>(null);
   const [moved, setMoved] = useState<string>();
   useEffect(() => {
     navigator.storage?.estimate?.().then((e) => setStorage(`${((e.usage || 0) / 1024 / 1024).toFixed(0)} MB used on this phone`));
@@ -44,6 +47,25 @@ export function SettingsScreen() {
   return (
     <>
       <Header title="Settings" back="/" />
+      {wiping !== null && (
+        <ConfirmDeleteSheet
+          title="Remove everything from this phone?"
+          confirmLabel="Remove and sign out"
+          typeToConfirm={wiping > 0}
+          onClose={() => setWiping(null)}
+          onConfirm={async () => {
+            await wipeLocalData();
+            await signOut();
+          }}
+        >
+          <p>Deletes every property, photo, signature and document stored on this phone, then signs you out. What's in OneDrive is not touched.</p>
+          {wiping > 0 && (
+            <p className="font-semibold text-red-800 dark:text-red-200">
+              {wiping} changes or photos haven't reached OneDrive yet and would be lost. Sync first unless you're sure.
+            </p>
+          )}
+        </ConfirmDeleteSheet>
+      )}
       {picking && (
         <FolderPickerSheet
           current={rootLoc}
@@ -70,6 +92,18 @@ export function SettingsScreen() {
               Sign out
             </Button>
           </div>
+          <Button
+            kind="ghost"
+            className="mt-2 !px-0"
+            data-testid="wipe-phone"
+            onClick={async () => {
+              const c = await countPending();
+              setWiping(c.pendingPhotos + c.pendingChanges);
+            }}
+          >
+            Sign out and remove everything from this phone
+          </Button>
+          <p className="text-xs text-slate-500">Use this before selling, lending or handing in a phone. Everything in OneDrive stays.</p>
         </Card>
 
         <SectionTitle>Sync</SectionTitle>

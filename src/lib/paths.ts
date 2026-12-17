@@ -3,12 +3,14 @@
 // OneDrive/ (or wherever the landlord has put it: Settings → OneDrive folder)
 //   Property Inventories/
 //     _app/settings.json
-//     _private/{address-slug}_{propertyId}/documents/   landlord-only documents (never shared)
+//     _private/{address-slug}_{propertyId}/documents/   (older versions only: moved into documents/)
 //     {address-slug}_{propertyId}/
-//       property.json
-//       documents/{documentId}.json + {documentId}_{file name}   documents shared with tenants
-//       tenancies/{tenancyId}/
-//         tenancy.json
+//       property.json                     the property folder itself is never shared
+//       documents/doc_{id}.json + {id}_{file name}   the landlord's document library (never shared)
+//       issued/{tenancyId}/{person}/      copies issued to ONE tenant, shared read-only with them alone
+//       records/{tenancyId}/              landlord-only copy of each signed PDF
+//       tenancies/{tenancyId}/            shared (edit) with this tenancy's tenants only
+//         tenancy.json, property.json (copy for tenants), receipts/
 //         inventories/{type}_{date}_{inventoryId}/
 //           inventory.json
 //           entries/{timestamp}_{authorId}_{entryId}.json

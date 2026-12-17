@@ -77,11 +77,11 @@ export class MockDrive {
       .reverse();
   }
   /** Owner, or a live permission for the user's email on the item or a parent. */
-  canAccess(user, item) {
+  canAccess(user, item, need = 'read') {
     if (!item) return false;
     if (item.driveId === user.drive) return true;
     const ids = new Set(this.ancestors(item.id).map((x) => x.id));
-    return this.permissions.some((p) => !p.revoked && ids.has(p.itemId) && p.email === user.mail.toLowerCase());
+    return this.permissions.some((p) => !p.revoked && ids.has(p.itemId) && p.email === user.mail.toLowerCase() && (need === 'read' || p.roles.includes('write')));
   }
   meta(it) {
     const by = (u) => (u ? { user: { id: u.id.toUpperCase(), email: u.mail, displayName: u.displayName } } : undefined);
@@ -99,6 +99,7 @@ export class MockDrive {
       parentReference: it.parentId ? { driveId: it.driveId, id: it.parentId, path: '/drive/root:/' + this.path(it.parentId).join('/') } : { driveId: it.driveId },
     };
     if (it.deleted) m.deleted = { state: 'deleted' };
+    if (this.permissions.some((p) => p.itemId === it.id && !p.revoked)) m.shared = { scope: 'users' };
     if (it.folder) m.folder = { childCount: [...this.items.values()].filter((x) => x.parentId === it.id && !x.deleted).length };
     else {
       m.file = { mimeType: it.mime };
@@ -232,6 +233,20 @@ export class MockDrive {
       if (!this.canAccess(user, start)) return deny(p);
       const segs = m[3].split('/').filter(Boolean);
       const suffix = m[4] || '';
+      if ((suffix === '/content' && method === 'PUT') || suffix === '/createUploadSession') {
+        // Writing needs edit access on the folder (or one above it).
+        const deepest = (() => {
+          let cur = start;
+          for (const sg of segs.slice(0, -1)) {
+            const c = this.child(cur.id, sg);
+            if (!c) break;
+            cur = c;
+          }
+          const leaf = this.child(cur.id, segs[segs.length - 1]);
+          return leaf || cur;
+        })();
+        if (!this.canAccess(user, deepest, 'write')) return deny('write ' + p);
+      }
       if (suffix === '/content' && method === 'PUT') {
         this.stats.puts++;
         const isPhoto = segs[segs.length - 1].endsWith('.jpg');
@@ -284,6 +299,8 @@ export class MockDrive {
       if (!this.canAccess(user, it)) return deny(p);
       const owner = it.driveId === user.drive;
       const sub = m[3] || '';
+      if ((method === 'DELETE' && !sub) || method === 'PATCH' || (sub === '/children' && method === 'POST'))
+        if (!this.canAccess(user, it, 'write')) return deny('write ' + p);
       if (sub === '/delta') {
         kind('delta');
         if (!owner) return json(400, { error: { code: 'invalidRequest', message: 'Delta is not supported on this shared item' } });

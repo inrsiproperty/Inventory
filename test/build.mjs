@@ -77,6 +77,8 @@ await fs.writeFile(path.join(out, 'assets/app.css'), css);
 // index.html
 let html = await fs.readFile(path.join(root, 'index.html'), 'utf8');
 html = html
+  // The test OneDrive answers on made-up hosts; let the page talk to them too.
+  .replace('https://*.svc.ms;', 'https://*.svc.ms https://download.mock https://upload.mock;')
   .replace('<script type="module" src="/src/main.tsx"></script>', '<script type="module" src="./assets/app.js"></script>')
   .replace('</head>', '  <link rel="stylesheet" href="./assets/app.css" />\n    <link rel="manifest" href="./manifest.webmanifest" />\n  </head>');
 await fs.writeFile(path.join(out, 'index.html'), html);

@@ -73,6 +73,10 @@ export interface Property {
   role?: Role; // this user's role for this property (default landlord)
   accessRevoked?: boolean; // tenant: the landlord removed access
   landlordDriveUserId?: string; // OneDrive "createdBy" id of the landlord, to verify authorship
+  /** Tenant: the tenancy whose folder was shared with us (folderId is then that tenancy folder) */
+  shareTenancyId?: string;
+  /** Landlord: sharing has moved from the whole property folder to each tenancy folder */
+  sharingV2?: boolean;
   folderName: string; // {address-slug}_{propertyId}
   driveId?: string;
   folderId?: string;
@@ -88,6 +92,8 @@ export interface TenantRef {
   invitedAt?: string;
   permissionIds?: string[];
   removedAt?: string;
+  /** OneDrive folder holding the documents issued to this tenant (shared read-only with them alone) */
+  docsFolderId?: string;
 }
 
 export interface Tenancy {
@@ -99,6 +105,9 @@ export interface Tenancy {
   depositRef?: string;
   status: 'active' | 'ended';
   createdAt: string;
+  // local
+  /** OneDrive id of tenancies/{id}/, the folder shared with this tenancy's tenants */
+  folderId?: string;
   dirty: 0 | 1;
   sync?: SyncMeta;
 }
@@ -387,18 +396,35 @@ export interface PropertyDocument {
   issuedOn?: string; // YYYY-MM-DD
   expiresOn?: string; // YYYY-MM-DD
   notes?: string;
-  /** Visible to tenants (kept in the shared property folder) or private to the landlord */
-  shared: boolean;
+  /** Old (pre-January) flag: shared with every tenant of the property. Replaced by `issue`. */
+  shared?: boolean;
+  /** Who it is issued to: everyone on a tenancy, or one tenant of it. Empty or missing: not issued. */
+  issue?: IssueRule[];
+  /** Belongs to this tenancy (e.g. its tenancy agreement) */
+  tenancyId?: string;
+  /** SHA-256 of the file, so what was issued can be proved later */
+  sha256?: string;
+  /** Tenant: when it was issued to them */
+  issuedAt?: string;
   createdAt: string;
   createdBy: string;
   updatedAt: string;
   // local
-  /** Where it is in OneDrive now (undefined: not uploaded yet) */
-  location?: 'shared' | 'private';
+  /** Where it is in OneDrive now (undefined: not uploaded yet). 'shared' is the old name for 'library'. */
+  location?: 'library' | 'shared' | 'private' | 'issued';
+  /** Tenant: the issued copy in the landlord's OneDrive */
+  fileItemId?: string;
+  fileDriveId?: string;
   hasBlob: 0 | 1;
   deleted?: 0 | 1;
   dirty: 0 | 1;
   sync?: SyncMeta;
+}
+
+export interface IssueRule {
+  tenancyId: string;
+  /** One tenant (lower case). Missing: everyone on the tenancy, including tenants added later. */
+  email?: string;
 }
 
 /** A tenant's "I've received this" for a shared document. */

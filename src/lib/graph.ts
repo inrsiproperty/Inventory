@@ -20,6 +20,8 @@ export interface DriveItem {
   createdBy?: { user?: { id?: string; email?: string; displayName?: string } };
   lastModifiedBy?: { user?: { id?: string; email?: string; displayName?: string } };
   '@microsoft.graph.downloadUrl'?: string;
+  /** Present when the item has been shared with anyone */
+  shared?: { scope?: string; owner?: unknown };
 }
 
 export interface Permission {
@@ -28,7 +30,9 @@ export interface Permission {
   grantedToV2?: { user?: { id?: string; email?: string; displayName?: string } };
   grantedToIdentitiesV2?: { user?: { id?: string; email?: string; displayName?: string } }[];
   invitation?: { email?: string };
-  link?: { webUrl?: string };
+  link?: { webUrl?: string; scope?: string; type?: string };
+  /** Set on permissions that come from a parent folder */
+  inheritedFrom?: { id?: string; path?: string };
 }
 
 /** Where to write: either a path from the drive root of /me/drive, or a folder item in any drive. */
@@ -242,7 +246,7 @@ export async function listChildrenById(driveId: string, itemId: string): Promise
 }
 
 /** Share a folder with people by email (write access, sign-in required). Returns the new permissions. */
-export async function invite(driveId: string, itemId: string, emails: string[], message: string): Promise<Permission[]> {
+export async function invite(driveId: string, itemId: string, emails: string[], message: string, role: 'read' | 'write' = 'write'): Promise<Permission[]> {
   const r = await call(`/drives/${driveId}/items/${itemId}/invite`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -251,7 +255,7 @@ export async function invite(driveId: string, itemId: string, emails: string[], 
       message: message.slice(0, 2000),
       requireSignIn: true,
       sendInvitation: true,
-      roles: ['write'],
+      roles: [role],
     }),
   });
   return (await r.json()).value || [];

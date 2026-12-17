@@ -4,6 +4,8 @@ import { Button, Card, Chip, Empty, Field, Header, Icon, Screen, SectionTitle, S
 import { ReportIssueButton, useUI } from '../components/Overlays';
 import { ConfirmDeleteSheet } from '../components/ConfirmDelete';
 import { expiryState } from '../lib/documents';
+import { AddDocumentSheet } from './Documents';
+import { tamperNotes } from '../lib/sharing';
 import type { RootLocation } from '../lib/root';
 import {
   createProperty,
@@ -11,8 +13,8 @@ import {
   deleteProperty,
   deleteTenancy,
   deleteTenant,
-  joinLink,
   removeTenantAccess,
+  tenancyLink,
   sendToTenant,
   startInventory,
   updateProperty,
@@ -276,6 +278,9 @@ export function PropertyScreen({ id }: { id: string }) {
       unconfirmed: docs.filter((d) => d.shared && !receipts.some((r) => r.docId === d.id && r.userId === me)).length,
     };
   }, [id]);
+  const contracts = useLive(async () => (await db.documents.where('propertyId').equals(id).toArray()).filter((d) => !d.deleted && d.tenancyId && d.type === 'tenancy-agreement'), [id], []);
+  const tamper = useLive(() => tamperNotes(id), [id], []);
+  const [addContract, setAddContract] = useState<string | null>(null);
   const [manage, setManage] = useState<{ tenancyId: string; t: TenantRef } | null>(null);
   const [forget, setForget] = useState(false);
   const [startFor, setStartFor] = useState<string | null>(null);
@@ -375,6 +380,23 @@ export function PropertyScreen({ id }: { id: string }) {
             <Icon name="next" />
           </div>
         </Card>
+        {landlord && p.folderId && (
+          <Card className="mt-3" onClick={() => go(`/property/${id}/access`)} data-testid="open-access">
+            <div className="flex items-center gap-3">
+              <Icon name="alert" />
+              <div className="flex-1">
+                <p className="font-semibold">Who has access</p>
+                <p className="text-sm text-slate-600 dark:text-slate-400">Check every OneDrive share for this property</p>
+                {!!tamper?.length && (
+                  <p className="text-sm font-semibold text-red-700 dark:text-red-300" data-testid="tamper-badge">
+                    {plural(tamper.length, 'file')} changed or removed by someone else
+                  </p>
+                )}
+              </div>
+              <Icon name="next" />
+            </div>
+          </Card>
+        )}
         {err && <p className="text-red-700 dark:text-red-300 mt-3" data-testid="property-error">{err}</p>}
         <SectionTitle>Tenancies</SectionTitle>
         {!tenancies.length && <Empty>{landlord ? 'Add a tenancy (tenant names, emails and start date) to start the check-in.' : 'Loading from OneDrive…'}</Empty>}
@@ -398,6 +420,24 @@ export function PropertyScreen({ id }: { id: string }) {
                     </button>
                   )}
                 </div>
+                {(() => {
+                  const c = contracts?.find((d) => d.tenancyId === t.id);
+                  if (c)
+                    return (
+                      <button className="tap mt-2 flex w-full items-center gap-2 text-left text-sm" onClick={() => go(`/property/${id}/documents`)} data-testid="tenancy-contract">
+                        <Icon name="file" className="w-5 h-5 text-blue-700 dark:text-blue-300" />
+                        <span className="flex-1">
+                          Tenancy agreement: <strong>{c.title}</strong>
+                        </span>
+                        <Icon name="next" className="w-5 h-5" />
+                      </button>
+                    );
+                  return landlord ? (
+                    <Button kind="ghost" className="mt-1 !px-0" onClick={() => setAddContract(t.id)} data-testid="add-tenancy-contract">
+                      <Icon name="plus" /> Add tenancy agreement
+                    </Button>
+                  ) : null;
+                })()}
                 <div className="mt-3 space-y-2">
                   {ti.map((inv) => (
                     <Button key={inv.id} className="w-full justify-between" onClick={() => go(`/inventory/${inv.id}`)} data-testid="open-inventory">
@@ -451,7 +491,14 @@ export function PropertyScreen({ id }: { id: string }) {
                       </div>
                     ))}
                     {p.driveId && t.tenants.some((x) => x.invitedAt && !x.removedAt) && (
-                      <Button kind="ghost" onClick={() => setShareLink(joinLink(p))}>
+                      <Button
+                        kind="ghost"
+                        onClick={async () => {
+                          const l = await tenancyLink(t.id);
+                          if (l) setShareLink(l);
+                          else setErr('Connect to the internet to get the link.');
+                        }}
+                      >
                         Show the tenant's link again
                       </Button>
                     )}
@@ -479,9 +526,20 @@ export function PropertyScreen({ id }: { id: string }) {
           }}
         >
           <p>Takes them off this tenancy, for example after they move out or if they were added by mistake.</p>
-          {manage.t.invitedAt && !manage.t.removedAt && <p>They also lose access to this property's OneDrive folder straight away.</p>}
+          {manage.t.invitedAt && !manage.t.removedAt && <p>They also lose access to the tenancy folder straight away.</p>}
+          <p>Documents issued to them are taken back.</p>
           <p className="text-sm">Anything they already signed or wrote in an inventory stays, as part of the record.</p>
         </ConfirmDeleteSheet>
+      )}
+      {addContract && (
+        <AddDocumentSheet
+          propertyId={id}
+          tenancies={tenancies}
+          initialType="tenancy-agreement"
+          tenancyId={addContract}
+          onClose={() => setAddContract(null)}
+          onAdded={() => toast('Tenancy agreement added')}
+        />
       )}
       {forget && (
         <ConfirmDeleteSheet
@@ -508,8 +566,8 @@ function ShareLinkSheet({ link, address, onClose }: { link: string; address: str
   return (
     <Sheet open onClose={onClose} title="Sent to your tenant">
       <p className="mb-3">
-        Microsoft has emailed them an invitation to the property's OneDrive folder. Also send them this link by text or email; it opens the app straight
-        on the inventory. They have 7 days to review and sign.
+        Microsoft has emailed them an invitation to this tenancy's folder in your OneDrive (only this tenancy, not the rest of the property). Also
+        send them this link by text or email; it opens the app straight on the inventory. They have 7 days to review and sign.
       </p>
       <p className="mb-3 text-sm text-slate-600 dark:text-slate-400">
         Tenants with Gmail or other addresses can use them: the app helps them make a free Microsoft account with that same address.

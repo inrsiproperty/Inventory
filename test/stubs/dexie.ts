@@ -126,6 +126,10 @@ export class Table<T, K = string> {
   async toArray(): Promise<T[]> {
     return req((await this.store('readonly')).getAll()) as Promise<T[]>;
   }
+  async clear() {
+    await req((await this.store('readwrite')).clear());
+    notify();
+  }
   async count() {
     return req((await this.store('readonly')).count());
   }

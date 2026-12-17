@@ -8,7 +8,7 @@ import { localChange } from './events';
 import * as G from './graph';
 import { SHARED_DOCS_DIR, privateDocsDir } from './paths';
 import { rootPath, rootTarget } from './root';
-import type { DocReceipt, DocRules, DocType, Property, PropertyDocument } from './types';
+import type { DocReceipt, DocRules, DocType, IssueRule, Property, PropertyDocument } from './types';
 import { nowIso, safeSegment, uuid } from './util';
 
 export interface DocTypeInfo {
@@ -127,7 +127,19 @@ export interface NewDocument {
   issuedOn?: string;
   expiresOn?: string;
   notes?: string;
-  shared: boolean;
+  /** Who to issue it to (see IssueRule). Empty: kept private. */
+  issue?: IssueRule[];
+  /** Belongs to one tenancy, e.g. its tenancy agreement */
+  tenancyId?: string;
+}
+
+async function sha256Hex(b: Blob) {
+  try {
+    const h = await crypto.subtle.digest('SHA-256', await b.arrayBuffer());
+    return [...new Uint8Array(h)].map((x) => x.toString(16).padStart(2, '0')).join('');
+  } catch {
+    return undefined;
+  }
 }
 
 export async function addDocument(propertyId: string, file: File | Blob, name: string, input: NewDocument): Promise<string> {
@@ -149,7 +161,9 @@ export async function addDocument(propertyId: string, file: File | Blob, name: s
     issuedOn: input.issuedOn || undefined,
     expiresOn: input.expiresOn || undefined,
     notes: input.notes?.trim() || undefined,
-    shared: input.shared,
+    issue: input.issue?.length ? input.issue : undefined,
+    tenancyId: input.tenancyId,
+    sha256: await sha256Hex(file),
     createdAt: now,
     createdBy: u.id,
     updatedAt: now,
@@ -164,7 +178,7 @@ export async function addDocument(propertyId: string, file: File | Blob, name: s
   return id;
 }
 
-export async function updateDocument(id: string, patch: Partial<Pick<PropertyDocument, 'type' | 'title' | 'issuedOn' | 'expiresOn' | 'notes' | 'shared'>>) {
+export async function updateDocument(id: string, patch: Partial<Pick<PropertyDocument, 'type' | 'title' | 'issuedOn' | 'expiresOn' | 'notes' | 'issue' | 'tenancyId'>>) {
   const d = await db.documents.get(id);
   if (!d) throw new Error('Document not found');
   await landlordProperty(d.propertyId);
@@ -204,33 +218,42 @@ export async function acknowledgeDocument(id: string) {
   localChange();
 }
 
-/** Queue an email to the current tenants with these documents attached (sent by the sync engine). */
-export async function emailDocuments(propertyId: string, docIds: string[]): Promise<number> {
+/**
+ * Queue emails with these documents attached (sent by the sync engine). Each tenant only gets the documents
+ * issued to them. `only` limits it to one tenant.
+ */
+export async function emailDocuments(propertyId: string, docIds: string[], only?: { tenancyId: string; email: string }): Promise<number> {
   const p = await landlordProperty(propertyId);
   const u = await me();
   const docs = (await db.documents.bulkGet(docIds)).filter((d): d is PropertyDocument => !!d && !d.deleted);
   if (!docs.length) throw new Error('Pick at least one document.');
   const tenancies = await db.tenancies.where('propertyId').equals(propertyId).toArray();
-  const current = tenancies.filter((t) => t.status !== 'ended');
-  const seen = new Set<string>();
-  const to = (current.length ? current : tenancies)
-    .flatMap((t) => t.tenants)
-    .filter((t) => !t.removedAt && t.email.trim())
-    .filter((t) => (seen.has(t.email.trim().toLowerCase()) ? false : (seen.add(t.email.trim().toLowerCase()), true)))
-    .map((t) => ({ name: t.name || t.email, email: t.email.trim() }));
-  if (!to.length) throw new Error('No tenant email addresses for this property. Add them to the tenancy first.');
-  await db.emails.put({
-    id: uuid(),
-    propertyId,
-    docIds: docs.map((d) => d.id),
-    to,
-    cc: u.email ? [{ name: u.name, email: u.email }] : [],
-    subject: docs.length === 1 ? `${docs[0].title}: ${p.address}` : `Documents for ${p.address}`,
-    status: 'pending',
-    createdAt: nowIso(),
-  });
+  const people = new Map<string, { name: string; email: string; docs: PropertyDocument[] }>();
+  for (const d of docs)
+    for (const t of tenancies)
+      for (const ref of t.tenants) {
+        const email = ref.email.trim().toLowerCase();
+        if (!email || ref.removedAt) continue;
+        if (only && (only.tenancyId !== t.id || only.email.toLowerCase() !== email)) continue;
+        if (!d.issue?.some((r) => r.tenancyId === t.id && (!r.email || r.email.toLowerCase() === email))) continue;
+        const cur = people.get(email) || { name: ref.name || email, email, docs: [] };
+        if (!cur.docs.includes(d)) cur.docs.push(d);
+        people.set(email, cur);
+      }
+  if (!people.size) throw new Error('These documents are not issued to anyone with an email address yet. Issue them to a tenant first.');
+  for (const person of people.values())
+    await db.emails.put({
+      id: uuid(),
+      propertyId,
+      docIds: person.docs.map((d) => d.id),
+      to: [{ name: person.name, email: person.email }],
+      cc: u.email ? [{ name: u.name, email: u.email }] : [],
+      subject: person.docs.length === 1 ? `${person.docs[0].title}: ${p.address}` : `Documents for ${p.address}`,
+      status: 'pending',
+      createdAt: nowIso(),
+    });
   localChange();
-  return to.length;
+  return people.size;
 }
 
 export const docFileName = (d: Pick<PropertyDocument, 'id'>) => `doc_${d.id}.json`;
@@ -240,9 +263,9 @@ export const RECEIPT_RE = /^receipt_([0-9a-f-]{36})_(.+)\.json$/i;
 
 // ---------- files in OneDrive ----------
 
-/** Where a document's files go: the shared property folder, or the landlord-only _private folder. */
-export async function docPlace(p: Property, where: 'shared' | 'private'): Promise<{ t: G.DriveTarget; dir: string }> {
-  if (where === 'shared') return { t: { kind: 'folder', driveId: p.driveId!, folderId: p.folderId! }, dir: SHARED_DOCS_DIR };
+/** Where a document's files are: the landlord's library (property folder, never shared), or the old _private folder. */
+export async function docPlace(p: Property, where: 'library' | 'shared' | 'private'): Promise<{ t: G.DriveTarget; dir: string }> {
+  if (where === 'library' || where === 'shared') return { t: { kind: 'folder', driveId: p.driveId!, folderId: p.folderId! }, dir: SHARED_DOCS_DIR };
   const r = await rootTarget();
   return { t: r.target, dir: rootPath(r, privateDocsDir(p)) };
 }
@@ -251,8 +274,15 @@ export async function docBlob(p: Property, d: PropertyDocument): Promise<Blob | 
   const local = await db.blobs.get(`${d.id}:doc`);
   if (local) return local.blob;
   if (!d.location) return null;
-  const { t, dir } = await docPlace(p, d.location);
-  const b = await G.downloadByPath(t, `${dir}/${d.storedName}`);
+  let b: Blob | null;
+  if (d.location === 'issued') {
+    // Tenant: the read-only copy issued to them.
+    if (!d.fileItemId || !d.fileDriveId) return null;
+    b = await G.downloadById(d.fileDriveId, d.fileItemId);
+  } else {
+    const { t, dir } = await docPlace(p, d.location);
+    b = await G.downloadByPath(t, `${dir}/${d.storedName}`);
+  }
   if (b) {
     await db.blobs.put({ key: `${d.id}:doc`, blob: b });
     await db.documents.update(d.id, { hasBlob: 1 });

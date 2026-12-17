@@ -217,6 +217,8 @@ try {
   const tenantProps = await idbAll(T.page, 'properties');
   const tenantSees = await T.page.locator('main').textContent();
   const p2Graph = await graph(T.page, 'fake-token-tenant', 'GET', `https://graph.microsoft.com/v1.0/drives/${p2.driveId}/items/${p2.folderId}`);
+  // Even this property's own folder isn't shared: only the tenancy folder is.
+  const p1Graph = await graph(T.page, 'fake-token-tenant', 'GET', `https://graph.microsoft.com/v1.0/drives/${p1.driveId}/items/${p1.folderId}`);
   const p2Children = await graph(T.page, 'fake-token-tenant', 'GET', `https://graph.microsoft.com/v1.0/drives/${p2.driveId}/items/root-drive-landlord/children`);
   // A stranger with the same link.
   await S.page.goto(joinLink);
@@ -226,8 +228,8 @@ try {
   await shot(S.page, '04-stranger-refused');
   note(
     'P2-AC1 Tenant opens the invite link, signs in and sees only the one property',
-    privacyShown && tenantProps.length === 1 && tenantProps[0].id === p1.id && tenantSees.includes('Gillygate') && !tenantSees.includes('Bootham') && p2Graph.status === 403 && p2Children.status === 403 && /hasn't been shared/.test(strangerMsg),
-    `privacy notice shown before sign-in; after sign-in the tenant's phone has ${tenantProps.length} property (${tenantProps[0]?.address}); the landlord's other property is not listed and OneDrive refuses the tenant (HTTP ${p2Graph.status} on its folder, ${p2Children.status} on the landlord's root); a stranger using the same link is refused: "${strangerMsg.trim().slice(0, 90)}…"`,
+    privacyShown && tenantProps.length === 1 && tenantProps[0].id === p1.id && tenantSees.includes('Gillygate') && !tenantSees.includes('Bootham') && p2Graph.status === 403 && p1Graph.status === 403 && p2Children.status === 403 && /hasn't been shared/.test(strangerMsg),
+    `privacy notice shown before sign-in; after sign-in the tenant's phone has ${tenantProps.length} property (${tenantProps[0]?.address}); the landlord's other property is not listed and OneDrive refuses the tenant (HTTP ${p2Graph.status} on its folder, ${p2Children.status} on the landlord's root, and ${p1Graph.status} even on this property's own folder: only the tenancy folder is shared); a stranger using the same link is refused: "${strangerMsg.trim().slice(0, 90)}…"`,
   );
 
   // ---------- AC2: landlord and tenant add to the same item at the same time ----------
@@ -339,14 +341,16 @@ try {
   const L_ID = USERS['fake-token'].id;
   const invFolder = (await idbAll(L.page, 'inventories'))[0].folderName;
   const t1 = (await idbAll(L.page, 'tenancies')).find((t) => t.propertyId === p1.id);
-  const entriesRel = `tenancies/${t1.id}/inventories/${invFolder}/entries`;
+  // The tenant only has the tenancy folder, so paths are relative to it.
+  const entriesRel = `inventories/${invFolder}/entries`;
+  const tFolder = t1.folderId;
   const hob = items.find((i) => i.roomId === kitchen.id && i.name === 'Hob');
   const forge = (role, authorId, cond, id) =>
     JSON.stringify({ id, inventoryId: invId, propertyId: p1.id, roomId: kitchen.id, itemId: hob.id, authorId, authorRole: role, authorName: 'Forged', createdAt: new Date().toISOString(), type: 'rating', payload: { condition: cond } });
   const id1 = '11111111-1111-4111-8111-111111111111';
   const id2 = '22222222-2222-4222-8222-222222222222';
   const put = (name, body) =>
-    graph(T.page, 'fake-token-tenant', 'PUT', `https://graph.microsoft.com/v1.0/drives/${p1.driveId}/items/${p1.folderId}:/${entriesRel}/${name}:/content`, body, { 'Content-Type': 'application/json' });
+    graph(T.page, 'fake-token-tenant', 'PUT', `https://graph.microsoft.com/v1.0/drives/${p1.driveId}/items/${tFolder}:/${entriesRel}/${name}:/content`, body, { 'Content-Type': 'application/json' });
   const f1 = await put(`20261126T120000000Z_${L_ID}_${id1}.json`, forge('landlord', L_ID, 'Missing', id1));
   const f2 = await put(`20261126T120001000Z_${USERS['fake-token-tenant'].id}_${id2}.json`, forge('tenant', USERS['fake-token-tenant'].id, 'Damaged', id2));
   const victim = drive.files().find((f) => f.path.includes('/entries/') && JSON.parse(f.item.content.toString()).authorRole === 'landlord' && JSON.parse(f.item.content.toString()).type === 'rating');
@@ -419,7 +423,9 @@ try {
   const statusL = await L.page.getByTestId('inventory-status').textContent();
   const invL = (await idbAll(L.page, 'inventories'))[0];
   const invJson = JSON.parse(drive.files().find((f) => f.path.endsWith('/inventory.json') && f.path.includes(p1.folderName)).item.content.toString());
-  const pdfs = drive.files().filter((f) => f.path.includes(p1.folderName) && f.path.endsWith('.pdf'));
+  const pdfs = drive.files().filter((f) => f.path.includes(p1.folderName) && f.path.endsWith('.pdf') && f.path.includes('/exports/'));
+  // The landlord keeps their own copy where tenants can't reach.
+  const recordCopy = drive.files().find((f) => f.path.includes(`${p1.folderName}/records/`) && f.path.endsWith('.pdf'));
   const sigPngs = drive.files().filter((f) => f.path.includes('/signatures/') && f.path.endsWith('.png'));
   await shot(L.page, '08-landlord-locked');
   // Read-only on both phones.
@@ -447,8 +453,8 @@ try {
   await fs.writeFile(path.join(outDir, 'expect.json'), JSON.stringify({ hash: invL.contentHash, tenant: 'Alex Morgan', landlord: 'Test Landlord' }));
   note(
     'P2-AC4 After all signatures the inventory is read-only and the signed PDF is in OneDrive',
-    /signed and locked/i.test(statusL) && invL.status === 'locked' && invJson.status === 'locked' && invJson.contentHash === invL.contentHash && pdfs.length >= 1 && sigPngs.length >= 3 && lChips === 0 && lCamera === 0 && tReview === 0 && /crack in the bathroom tile/.test(postSignText) && /signed and locked/i.test(statusAfterPostSign) && signersAfterChange.some((s) => /needs to sign again/.test(s)),
-    `when the landlord added a note after the tenant signed, the tenant's signature showed "needs to sign again" until they re-signed; after both signed: status "${statusL.trim()}", inventory.json in OneDrive is locked with content fingerprint ${invL.contentHash?.slice(0, 12)}…, the signed PDF is in exports (${pdfs.map((f) => path.basename(f.path)).join(', ')}), ${sigPngs.length} signature images saved; no rating chips, camera, Agree or dispute buttons on either phone; the tenant's post-sign note shows separately and the inventory stays signed and locked`,
+    !!recordCopy && /signed and locked/i.test(statusL) && invL.status === 'locked' && invJson.status === 'locked' && invJson.contentHash === invL.contentHash && pdfs.length >= 1 && sigPngs.length >= 3 && lChips === 0 && lCamera === 0 && tReview === 0 && /crack in the bathroom tile/.test(postSignText) && /signed and locked/i.test(statusAfterPostSign) && signersAfterChange.some((s) => /needs to sign again/.test(s)),
+    `when the landlord added a note after the tenant signed, the tenant's signature showed "needs to sign again" until they re-signed; after both signed: status "${statusL.trim()}", inventory.json in OneDrive is locked with content fingerprint ${invL.contentHash?.slice(0, 12)}…, the signed PDF is in exports (${pdfs.map((f) => path.basename(f.path)).join(', ')}) and a landlord-only copy in records/ (${recordCopy ? 'yes' : 'no'}), ${sigPngs.length} signature images saved; no rating chips, camera, Agree or dispute buttons on either phone; the tenant's post-sign note shows separately and the inventory stays signed and locked`,
   );
 
   const mail = drive.mail.at(-1);
@@ -465,14 +471,14 @@ try {
   await L.page.goto(APP + `#/property/${p1.id}`);
   await L.page.getByTestId('remove-tenant').click();
   await L.page.waitForFunction(() => /Access removed/.test(document.body.textContent || ''), null, { timeout: 30000 });
-  const directly = await graph(T.page, 'fake-token-tenant', 'GET', `https://graph.microsoft.com/v1.0/drives/${p1.driveId}/items/${p1.folderId}`);
-  const writeTry = await graph(T.page, 'fake-token-tenant', 'PUT', `https://graph.microsoft.com/v1.0/drives/${p1.driveId}/items/${p1.folderId}:/${entriesRel}/x.json:/content`, '{}', { 'Content-Type': 'application/json' });
+  const directly = await graph(T.page, 'fake-token-tenant', 'GET', `https://graph.microsoft.com/v1.0/drives/${p1.driveId}/items/${tFolder}`);
+  const writeTry = await graph(T.page, 'fake-token-tenant', 'PUT', `https://graph.microsoft.com/v1.0/drives/${p1.driveId}/items/${tFolder}:/${entriesRel}/x.json:/content`, '{}', { 'Content-Type': 'application/json' });
   await syncNow(T.page);
   await T.page.goto(APP + `#/property/${p1.id}`);
   await T.page.getByTestId('access-ended').waitFor({ timeout: 20000 });
   await shot(T.page, '11-tenant-access-ended');
   await shot(L.page, '12-landlord-removed');
-  const permLeft = drive.livePermissions(p1.folderId).length;
+  const permLeft = drive.livePermissions(p1.folderId).length + drive.livePermissions(tFolder).length;
   note(
     'P2-AC5 Removing the tenant stops their access immediately',
     directly.status === 403 && writeTry.status === 403 && permLeft === 0,

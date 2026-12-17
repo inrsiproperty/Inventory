@@ -11,6 +11,7 @@ import { JoinScreen, pendingJoin, savePendingJoin } from './screens/Join';
 import { SignScreen } from './screens/Sign';
 import { PropertiesScreen, PropertyFormScreen, PropertyScreen, TenancyFormScreen } from './screens/Properties';
 import { DocumentsScreen } from './screens/Documents';
+import { AccessScreen } from './screens/Access';
 import { SettingsScreen } from './screens/Settings';
 import { Welcome } from './screens/Welcome';
 
@@ -58,12 +59,15 @@ function Routes() {
   const r = useRoute();
   const [a, b, c, d] = r;
   let screen: ReactNode;
+  // A join link opened while the app is already running only changes the #route.
+  if (a === 'join' && b && c && !pendingJoin()) savePendingJoin(decodeURIComponent(b), decodeURIComponent(c));
   const join = pendingJoin();
   if (a === 'join' || join) screen = <JoinScreen />;
   else if (a === 'property' && b === 'new') screen = <PropertyFormScreen />;
   else if (a === 'property' && b && c === 'edit') screen = <PropertyFormScreen id={b} />;
   else if (a === 'property' && b && c === 'tenancy' && d === 'new') screen = <TenancyFormScreen propertyId={b} />;
   else if (a === 'property' && b && c === 'documents') screen = <DocumentsScreen propertyId={b} />;
+  else if (a === 'property' && b && c === 'access') screen = <AccessScreen propertyId={b} />;
   else if (a === 'property' && b) screen = <PropertyScreen id={b} />;
   else if (a === 'tenancy' && b && c === 'edit') screen = <TenancyFormScreen id={b} />;
   else if (a === 'inventory' && b) {

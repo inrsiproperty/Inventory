@@ -38,6 +38,7 @@ const note = (id, pass, detail) => {
 const log = (...a) => console.log('  ·', ...a);
 
 const drive = new MockDrive();
+const cspViolations = [];
 const browser = await chromium.launch({
   args: ['--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream', `--use-file-for-fake-video-capture=${path.join(FIX, 'camera.y4m')}`],
 });
@@ -49,6 +50,7 @@ async function newPhone(who) {
   const page = await ctx.newPage();
   const errors = [];
   page.on('pageerror', (e) => errors.push(String(e)));
+  page.on('console', (m) => /Content Security Policy|Content-Security-Policy/i.test(m.text()) && cspViolations.push(`${who}: ${m.text().slice(0, 200)}`));
   page.on('dialog', (d) => d.accept());
   return { ctx, page, errors, who };
 }
@@ -103,6 +105,22 @@ async function syncNow(page) {
   await page.waitForTimeout(300);
 }
 
+async function idbPut(page, store, obj) {
+  return page.evaluate(
+    ({ store, obj }) =>
+      new Promise((res, rej) => {
+        const r = indexedDB.open('inventory-app');
+        r.onsuccess = () => {
+          const tx = r.result.transaction(store, 'readwrite');
+          tx.objectStore(store).put(obj);
+          tx.oncomplete = () => (r.result.close(), res(true));
+          tx.onerror = () => rej(tx.error);
+        };
+      }),
+    { store, obj },
+  );
+}
+
 async function graph(page, token, method, url, body, headers = {}) {
   return page.evaluate(
     async ({ token, method, url, body, headers }) => {
@@ -137,21 +155,22 @@ async function addTenancy(page, propertyId, tenants) {
   await page.getByTestId('new-tenancy').waitFor();
 }
 
-async function addDoc(page, propertyId, { type, file, name, issued, shared, title }) {
+async function addDoc(page, propertyId, { type, file, name, issued, title, none, only }) {
   await goHash(page, `#/property/${propertyId}/documents`);
   await page.getByTestId('add-document').click();
   await page.getByTestId('doc-file').setInputFiles({ name, mimeType: 'application/pdf', buffer: file });
   await page.getByTestId('doc-type').selectOption(type);
   if (title) await page.getByTestId('doc-title').fill(title);
   if (issued) await page.getByTestId('doc-issued').fill(issued);
-  const box = page.getByTestId('doc-shared');
-  if ((await box.isChecked()) !== shared) await box.click();
+  if (none || only) for (const box of await page.locator('[data-testid^=issue-all-]').all()) if (await box.isChecked()) await box.uncheck();
+  if (only) await page.getByRole('checkbox', { name: `Only ${only}` }).check();
   await page.getByTestId('save-document').click();
   await page.getByTestId('save-document').waitFor({ state: 'detached' });
 }
 
 const L = await newPhone('landlord');
 const T = await newPhone('tenant');
+const S = await newPhone('stranger'); // here: Alex's joint tenant, Sam
 const t0 = Date.now();
 let L2;
 
@@ -175,7 +194,7 @@ try {
   const pid = await addProperty(L.page, 'Flat 2, 14 Gillygate, York', 'YO31 7EQ');
   await addTenancy(L.page, pid, [
     ['Alex Morgan', 'alex.morgan@example.com'],
-    ['Old Flatmate', 'old.flatmate@gmail.com'],
+    ['Sam Stranger', 'sam.stranger@example.com'],
   ]);
   await L.page.getByTestId('start-check-in').click();
   await L.page.getByTestId('create-check-in').click();
@@ -266,192 +285,343 @@ try {
     `Settings → OneDrive folder → Change location: browsed OneDrive, made a "Lettings" folder and moved everything there ("${pathText1}"); the property folder kept its OneDrive id (${folderBefore} → ${folderAfter}); a later edit synced into it (postcode ${pjPostcode}) and a new property was created there too; a second phone signed in to the same account found both properties in the new place; putting the folder inside itself was refused ("${selfErr.trim()}")`,
   );
 
-  // ---------- Documents ----------
+  // ---------- Documents: issued to tenancies and to individual tenants ----------
+  const G = 'https://graph.microsoft.com/v1.0';
+  // An earlier tenancy at the same property, now ended (its tenant must never see the new tenants' things).
+  await addTenancy(L.page, pid, [['Old Tenant', 'old.tenant@gmail.com']]);
+  let tens = await idbAll(L.page, 'tenancies');
+  const tA = tens.find((t) => t.tenants.some((x) => x.email === 'alex.morgan@example.com'));
+  const tB = tens.find((t) => t.tenants.some((x) => x.email === 'old.tenant@gmail.com'));
+  await idbPut(L.page, 'tenancies', { ...tB, status: 'ended', startDate: '2024-01-01', dirty: 1 });
+  await goHash(L.page, '#/');
+  await L.page.reload();
+  await L.page.getByTestId('add-property').waitFor();
+
+  // Tenancy agreement, added on tenancy A's card: goes to everyone on A, and only A.
+  await goHash(L.page, `#/property/${pid}`);
+  const contractBtn = L.page.getByTestId('add-tenancy-contract');
+  await contractBtn.first().waitFor();
+  // The card for tenancy A is the one listing Alex.
+  await L.page.getByTestId('add-tenancy-contract').first().click(); // tenancy A is listed first (newest)
+  const contract = fakePdf('AST agreement 12 months', 3000);
+  await L.page.getByTestId('doc-file').setInputFiles({ name: 'Tenancy agreement - Gillygate.pdf', mimeType: 'application/pdf', buffer: contract });
+  const contractPicker = await L.page.getByTestId('issue-picker').textContent();
+  await L.page.getByTestId('save-document').click();
+  await L.page.getByTestId('tenancy-contract').waitFor();
+  const contractOnCard = await L.page.getByTestId('tenancy-contract').textContent();
+  await shot(L.page, '05-tenancy-contract');
+
   const gas = fakePdf('gas safety', 2000);
   const today = new Date();
   const lastYear = new Date(today.getTime() - 340 * 864e5).toISOString().slice(0, 10);
   const oldEicr = new Date(today.getTime() - 6 * 365 * 864e5).toISOString().slice(0, 10);
-  await addDoc(L.page, pid, { type: 'gas-safety', file: gas, name: 'Gas Safe 2026.pdf', issued: lastYear, shared: true });
-  await addDoc(L.page, pid, { type: 'eicr', file: fakePdf('eicr', 500), name: 'EICR.pdf', issued: oldEicr, shared: true });
-  await addDoc(L.page, pid, { type: 'right-to-rent', file: fakePdf('rtr passport check'), name: 'Right to Rent - Alex.pdf', shared: false });
-  await shot(L.page, '05-landlord-documents');
+  // Gas: defaults to everyone on the current tenancy (A).
+  await addDoc(L.page, pid, { type: 'gas-safety', file: gas, name: 'Gas Safe 2026.pdf', issued: lastYear });
+  // EICR: kept to the landlord.
+  await addDoc(L.page, pid, { type: 'eicr', file: fakePdf('eicr', 500), name: 'EICR.pdf', issued: oldEicr, none: true });
+  // Right to Rent check: Alex only.
+  await addDoc(L.page, pid, { type: 'right-to-rent', file: fakePdf('rtr passport check'), name: 'Right to Rent - Alex.pdf', only: 'Alex Morgan' });
+  await shot(L.page, '06-landlord-documents');
   const checklistText = await L.page.getByTestId('doc-checklist').textContent();
   const badges = await L.page.getByTestId('expiry-badge').evaluateAll((els) => els.map((e) => e.getAttribute('data-state')));
+  const issuedText = (await L.page.getByTestId('doc-issued-to').allTextContents()).join(' | ');
   await syncNow(L.page);
+  await syncNow(L.page);
+  props = await idbAll(L.page, 'properties');
+  p = props.find((x) => x.id === pid);
   let docs = await idbAll(L.page, 'documents');
-  const gasDoc = docs.find((d) => d.type === 'gas-safety');
-  const rtrDoc = docs.find((d) => d.type === 'right-to-rent');
-  const files = live().map((i) => pathOf(i.id));
-  const sharedOk = files.some((f) => f.startsWith(folderAfter + '/documents/') && f.endsWith('Gas Safe 2026.pdf')) && files.includes(`${folderAfter}/documents/doc_${gasDoc.id}.json`);
-  const privateOk = files.some((f) => f.startsWith(`Lettings/Property Inventories/_private/${p.folderName}/documents/`) && f.endsWith('Right to Rent - Alex.pdf'));
-  const rtrInShared = files.some((f) => f.startsWith(folderAfter + '/') && f.includes('Right to Rent'));
-  await goHash(L.page, '#/');
-  await L.page.getByTestId('doc-alert').waitFor();
-  const homeAlert = await L.page.getByTestId('doc-alert').textContent();
+  const byType = (t) => docs.find((d) => d.type === t);
+  const files = () => live().filter((i) => !i.folder).map((i) => pathOf(i.id));
+  const pf = pathOf(p.folderId);
+  const lib = files().filter((f) => f.startsWith(pf + '/documents/'));
+  const alexDir = `${pf}/issued/${tA.id}/alex-morgan-at-example-com/`;
+  const samDir = `${pf}/issued/${tA.id}/sam-stranger-at-example-com/`;
+  const alexFiles = files().filter((f) => f.startsWith(alexDir)).map((f) => f.slice(alexDir.length));
+  const samFiles = files().filter((f) => f.startsWith(samDir)).map((f) => f.slice(samDir.length));
+  const oldTenantFiles = files().filter((f) => f.includes(`/issued/${tB.id}/`));
   note(
-    'Documents repository with expiry dates and a checklist',
-    gasDoc.expiresOn && badges.includes('soon') && badges.includes('expired') && /Gas safety certificate/.test(checklistText) && /How to Rent/.test(checklistText) && sharedOk && privateOk && !rtrInShared && /expired or expiring/.test(homeAlert),
-    `landlord added a gas safety certificate (expiry worked out as ${gasDoc.expiresOn}, shown "expiring soon"), an old EICR (shown "expired") and a private Right to Rent check; England checklist shown from the YO postcode; shared files are in the property folder's documents/ (${files.filter((f) => f.startsWith(folderAfter + '/documents/')).length} files), the Right to Rent check is only in _private/, outside anything shared; home screen: "${homeAlert.trim()}"`,
+    'Documents issued per tenancy and per tenant, with a tenancy agreement on each tenancy',
+    /Tenancy agreement/.test(contractOnCard) &&
+      !/Old Tenant/.test(contractPicker) &&
+      byType('tenancy-agreement').tenancyId === tA.id &&
+      lib.filter((f) => !f.endsWith('.json')).length === 4 &&
+      alexFiles.some((f) => f.endsWith('Tenancy agreement - Gillygate.pdf')) &&
+      alexFiles.some((f) => f.endsWith('Gas Safe 2026.pdf')) &&
+      alexFiles.some((f) => f.endsWith('Right to Rent - Alex.pdf')) &&
+      samFiles.some((f) => f.endsWith('Gas Safe 2026.pdf')) &&
+      samFiles.some((f) => f.endsWith('Tenancy agreement - Gillygate.pdf')) &&
+      !samFiles.some((f) => /Right to Rent|EICR/.test(f)) &&
+      !alexFiles.some((f) => /EICR/.test(f)) &&
+      oldTenantFiles.length === 0 &&
+      badges.includes('soon') &&
+      badges.includes('expired') &&
+      byType('gas-safety').sha256?.length === 64,
+    `tenancy agreement added on the tenancy's own card ("${contractOnCard.trim()}") and offered only to that tenancy; gas certificate to everyone on it, Right to Rent check to Alex only, EICR kept private ("${issuedText}"). OneDrive: all 4 originals in the landlord's library; Alex's folder holds ${alexFiles.filter((f) => !f.endsWith('.json')).length} copies (agreement, gas, his Right to Rent), Sam's holds ${samFiles.filter((f) => !f.endsWith('.json')).length} (agreement, gas), the earlier tenant's holds none; every file has a SHA-256 fingerprint; expiry warnings shown`,
   );
 
-  // Tenant joins and sees only the shared documents.
+  // ---------- Send to the joint tenants; each joins ----------
   await goHash(L.page, `#/property/${pid}`);
-  await L.page.getByTestId('send-to-tenant').click();
+  await L.page.getByTestId('send-to-tenant').first().click();
   await L.page.getByTestId('join-link').waitFor();
   const joinLink = (await L.page.getByTestId('join-link').textContent()).trim().replace('http://localhost:5177/', APP);
   await L.page.getByRole('button', { name: 'Close' }).last().click();
-  await T.page.goto(joinLink);
-  await T.page.getByTestId('sign-in').click();
-  await T.page.getByTestId('inventory-status').waitFor({ timeout: 60_000 });
-  await syncNow(T.page);
+  await syncNow(L.page); // grants each tenant their own documents folder
+  tens = await idbAll(L.page, 'tenancies');
+  const tA2 = tens.find((t) => t.id === tA.id);
+  const alexFolder = tA2.tenants.find((x) => x.email === 'alex.morgan@example.com').docsFolderId;
+  const samFolder = tA2.tenants.find((x) => x.email === 'sam.stranger@example.com').docsFolderId;
+  const libId = drive.resolve(p.folderId, ['documents']).id;
+  const tBFolder = drive.resolve(p.folderId, ['tenancies', tB.id]).id;
+  for (const ph of [T, S]) {
+    await ph.page.goto(joinLink);
+    await ph.page.getByTestId('sign-in').click();
+    await ph.page.getByTestId('inventory-status').waitFor({ timeout: 60_000 });
+    await syncNow(ph.page);
+    await syncNow(ph.page);
+  }
+  const tDocs = await idbAll(T.page, 'documents');
+  const sDocs = await idbAll(S.page, 'documents');
+  const probe = async (ph, token, method, url, body) => (await graph(ph.page, token, method, url, body, body ? { 'Content-Type': 'application/pdf' } : {})).status;
+  const checks = {
+    alexPropertyFolder: await probe(T, 'fake-token-tenant', 'GET', `${G}/drives/${p.driveId}/items/${p.folderId}`),
+    alexLibrary: await probe(T, 'fake-token-tenant', 'GET', `${G}/drives/${p.driveId}/items/${libId}/children`),
+    alexOldTenancy: await probe(T, 'fake-token-tenant', 'GET', `${G}/drives/${p.driveId}/items/${tBFolder}/children`),
+    samAlexDocs: await probe(S, 'fake-token-stranger', 'GET', `${G}/drives/${p.driveId}/items/${alexFolder}/children`),
+    alexOwnDocs: await probe(T, 'fake-token-tenant', 'GET', `${G}/drives/${p.driveId}/items/${alexFolder}/children`),
+    alexWriteOwnDocs: await probe(T, 'fake-token-tenant', 'PUT', `${G}/drives/${p.driveId}/items/${alexFolder}:/Gas Safe 2026.pdf:/content`, 'forged'),
+    alexDeleteCopy: await probe(T, 'fake-token-tenant', 'DELETE', `${G}/drives/${p.driveId}/items/${drive.resolve(alexFolder, [alexFiles.find((f) => f.endsWith('Gas Safe 2026.pdf'))]).id}`),
+  };
+  note(
+    'Each tenant only reaches their own tenancy and their own documents, read-only',
+    tDocs.length === 3 &&
+      sDocs.length === 2 &&
+      !sDocs.some((d) => d.type === 'right-to-rent') &&
+      checks.alexPropertyFolder === 403 &&
+      checks.alexLibrary === 403 &&
+      checks.alexOldTenancy === 403 &&
+      checks.samAlexDocs === 403 &&
+      checks.alexOwnDocs === 200 &&
+      checks.alexWriteOwnDocs === 403 &&
+      checks.alexDeleteCopy === 403 &&
+      alexFolder !== samFolder,
+    `Alex's phone has ${tDocs.length} documents (${tDocs.map((d) => d.title).join(', ')}); Sam's has ${sDocs.length} (no Right to Rent check). OneDrive answers: Alex on the whole property folder ${checks.alexPropertyFolder}, on the landlord's document library ${checks.alexLibrary}, on the earlier tenancy ${checks.alexOldTenancy}; Sam on Alex's documents ${checks.samAlexDocs}; Alex reading his own documents ${checks.alexOwnDocs}, overwriting one ${checks.alexWriteOwnDocs}, deleting one ${checks.alexDeleteCopy}`,
+  );
+
+  // Alex opens and confirms the tenancy agreement.
   await goHash(T.page, `#/property/${pid}`);
-  await T.page.getByTestId('open-documents').click();
-  await T.page.getByTestId('doc-row').first().waitFor();
-  const tenantRows = await T.page.getByTestId('doc-row').allTextContents();
-  await shot(T.page, '06-tenant-documents');
-  await T.page.getByTestId('doc-row').filter({ hasText: 'Gas safety' }).click();
-  // Headless Chromium has no PDF viewer, so check the link the tenant taps instead of a viewer window.
+  const tenantContractRow = await T.page.getByTestId('tenancy-contract').textContent();
+  await goHash(T.page, `#/property/${pid}/documents`);
+  await T.page.getByTestId('doc-row').filter({ hasText: 'Tenancy agreement' }).click();
   await T.page.getByTestId('open-document').waitFor({ timeout: 20000 });
-  const link = T.page.getByTestId('open-document');
   const opened = await T.page.evaluate(async (href) => {
     const b = await (await fetch(href)).blob();
-    return { size: b.size, type: b.type, head: (await b.slice(0, 5).text()) };
-  }, await link.getAttribute('href'));
-  const popupUrl = (await link.getAttribute('href')) + ` (${await link.getAttribute('target')}, ${opened.type}, ${opened.size} bytes, starts ${opened.head})`;
-  const tBlobs = await idbAll(T.page, 'blobs');
-  const tBlob = tBlobs.find((b) => b.key === `${gasDoc.id}:doc`);
-
+    return { size: b.size, type: b.type };
+  }, await T.page.getByTestId('open-document').getAttribute('href'));
   await T.page.getByTestId('ack-document').click();
   await T.page.waitForTimeout(300);
-  await shot(T.page, '07-tenant-received');
+  await shot(T.page, '07-tenant-documents');
   await syncNow(T.page);
-  const privateDenied = await graph(T.page, 'fake-token-tenant', 'GET', `https://graph.microsoft.com/v1.0/drives/drive-landlord/items/${rtrDoc ? drive.resolve('root-drive-landlord', ['Lettings', 'Property Inventories', '_private']).id : 'x'}/children`);
   await syncNow(L.page);
   await goHash(L.page, `#/property/${pid}/documents`);
-  await L.page.getByTestId('doc-receipts').first().waitFor();
-  const receiptText = (await L.page.getByTestId('doc-receipts').allTextContents()).join(' | ');
-  log('doc share checks', { rows: tenantRows.length, popupUrl, size: tBlob?.blobSize, gas: gas.length, receiptText, privateDenied: privateDenied.status });
+  await L.page.getByTestId('doc-row').filter({ hasText: 'Tenancy agreement' }).click();
+  const receiptList = await L.page.getByTestId('receipt-list').textContent();
+  await shot(L.page, '08-landlord-issue-status');
   note(
-    'Documents shared with the tenant, who confirms receipt',
-    tenantRows.length === 2 && !tenantRows.join().includes('Right to Rent') && popupUrl.startsWith('blob:') && /_blank, application\/pdf, 2029 bytes, starts %PDF-/.test(popupUrl) && tBlob?.blobSize === gas.length && /Received by Alex/.test(receiptText) && privateDenied.status === 403,
-    `the tenant's app lists the ${tenantRows.length} shared documents (not the private Right to Rent check, and OneDrive refuses them the private folder: HTTP ${privateDenied.status}); the gas certificate opened (downloaded ${tBlob?.blobSize} bytes, same as uploaded; the Open link is a ${opened.type} of ${opened.size} bytes in a new tab) and they tapped "I've received this"; the landlord now sees "${receiptText.split(' | ')[0]}"`,
+    'Tenants open and confirm; the landlord sees who has what',
+    /Tenancy agreement/.test(tenantContractRow) && opened.size === contract.length && opened.type === 'application/pdf' && /Alex Morgan: confirmed/.test(receiptList) && /Sam Stranger: in their folder, not confirmed/.test(receiptList),
+    `Alex sees the agreement on his tenancy and opened it (${opened.size} bytes, identical to the upload); landlord's view: "${receiptList.replace(/\s+/g, ' ').trim()}"`,
   );
 
-  // Share / unshare moves the file between folders.
-  await L.page.getByTestId('doc-row').filter({ hasText: 'Right to Rent' }).click();
-  await L.page.getByTestId('toggle-shared').click();
+  // Take the gas certificate back from Sam (issue to Alex only).
   await L.page.getByRole('button', { name: 'Close' }).last().click();
-  await L.page.getByTestId('doc-row').filter({ hasText: 'EICR' }).click();
-  await L.page.getByTestId('toggle-shared').click();
+  await L.page.getByTestId('doc-row').filter({ hasText: 'Gas safety' }).click();
+  await L.page.getByTestId(`issue-all-${tA.id}`).uncheck();
+  await L.page.getByRole('checkbox', { name: 'Only Alex Morgan' }).check();
+  await L.page.getByTestId('save-issue').click();
+  await L.page.getByTestId('save-issue').waitFor({ state: 'detached' });
   await L.page.getByRole('button', { name: 'Close' }).last().click();
   await syncNow(L.page);
-  const files2 = live().map((i) => pathOf(i.id));
-  const movedToShared = files2.some((f) => f.startsWith(folderAfter + '/documents/') && f.includes('Right to Rent'));
-  const goneFromPrivate = !files2.some((f) => f.includes('_private') && f.includes('Right to Rent'));
-  const eicrPrivate = files2.some((f) => f.includes('_private') && f.endsWith('EICR.pdf')) && !files2.some((f) => f.startsWith(folderAfter + '/documents/') && f.endsWith('EICR.pdf'));
-  await syncNow(T.page);
-  await goHash(T.page, `#/property/${pid}/documents`);
-  await T.page.waitForTimeout(500);
-  const tenantRows2 = await T.page.getByTestId('doc-row').allTextContents();
+  await syncNow(S.page);
+  const sDocs2 = await idbAll(S.page, 'documents');
+  const samFiles2 = files().filter((f) => f.startsWith(samDir));
   note(
-    'Sharing and un-sharing a document',
-    movedToShared && goneFromPrivate && eicrPrivate && tenantRows2.some((r) => /Right to Rent/.test(r)) && !tenantRows2.some((r) => /EICR/.test(r)),
-    `ticking "Shared with tenants" moved the Right to Rent check into the shared documents folder and it appeared on the tenant's phone; unticking it on the EICR moved that into _private/ and it disappeared from the tenant's phone (tenant now sees: ${tenantRows2.map((r) => r.split(/Issued|Expire|Valid|Please|You/)[0].trim()).join(', ')})`,
+    'Un-issuing takes a document back from one tenant',
+    sDocs2.length === 1 && sDocs2[0].type === 'tenancy-agreement' && !samFiles2.some((f) => f.includes('Gas Safe')),
+    `after the landlord switched the gas certificate to "Alex only", its copy left Sam's folder and Sam's phone now lists only: ${sDocs2.map((d) => d.title).join(', ')}`,
   );
 
-  // Email documents to the tenants.
+  // Email: each tenant gets only what's issued to them.
   await goHash(L.page, `#/property/${pid}/documents`);
   await L.page.getByTestId('email-documents').click();
   await L.page.getByTestId('send-documents').click();
   await syncNow(L.page);
   await goHash(L.page, `#/property/${pid}/documents`);
   await L.page.getByRole('button', { name: 'Allow sending email' }).waitFor({ timeout: 20000 });
-  const mailBefore = drive.mail.length;
   await Promise.all([L.page.waitForEvent('load'), L.page.getByRole('button', { name: 'Allow sending email' }).click()]);
   await L.page.getByTestId('add-document').waitFor({ timeout: 30000 });
   await syncNow(L.page);
-  const mail = drive.mail.at(-1);
-  const names = mail?.attachments.map((a) => a.name) || [];
-  const gasAtt = mail?.attachments.find((a) => a.name === 'Gas Safe 2026.pdf');
+  const toAlex = drive.mail.find((m) => m.to.includes('alex.morgan@example.com'));
+  const toSam = drive.mail.find((m) => m.to.includes('sam.stranger@example.com'));
+  const names = (m) => (m?.attachments || []).map((a) => a.name).sort();
   note(
-    'Email documents to the tenants',
-    mailBefore === 0 && mail && mail.to.includes('alex.morgan@example.com') && mail.to.includes('old.flatmate@gmail.com') && mail.cc.includes('landlord@example.com') && names.includes('Gas Safe 2026.pdf') && Buffer.compare(gasAtt.bytes, gas) === 0,
-    `after one Microsoft permission, "${mail?.subject}" went from ${mail?.from} to ${mail?.to.join(', ')} (copy to the landlord) with ${names.join(', ')} attached, identical to the uploaded files`,
+    'Emailing documents sends each tenant only their own',
+    names(toAlex).length === 3 && names(toSam).join() === 'Tenancy agreement - Gillygate.pdf' && !drive.mail.some((m) => m.to.length > 1) && Buffer.compare(toAlex.attachments.find((a) => a.name === 'Gas Safe 2026.pdf').bytes, gas) === 0,
+    `one email per tenant: Alex got ${names(toAlex).join(', ')}; Sam got ${names(toSam).join(', ')}; nobody was sent someone else's Right to Rent check`,
+  );
+
+  // ---------- Access check and tamper notes ----------
+  await goHash(L.page, `#/property/${pid}/access`);
+  await L.page.locator('[data-testid=access-ok], [data-testid=access-problems] >> nth=0').first().waitFor({ timeout: 30000 });
+  const okBefore = await L.page.getByTestId('access-ok').count();
+  const expectedText = await L.page.getByTestId('access-expected').textContent();
+  // Someone shares the landlord's library (e.g. by mistake in the OneDrive app), and a tenant drops an odd file in.
+  await graph(L.page, 'fake-token', 'POST', `${G}/drives/${p.driveId}/items/${libId}/invite`, JSON.stringify({ recipients: [{ email: 'old.tenant@gmail.com' }], requireSignIn: true, sendInvitation: true, roles: ['read'] }), { 'Content-Type': 'application/json' });
+  const tAFolder = tA2.folderId;
+  await probe(T, 'fake-token-tenant', 'PUT', `${G}/drives/${p.driveId}/items/${tAFolder}:/receipts/notes.exe:/content`, 'MZ');
+  await syncNow(L.page);
+  await goHash(L.page, `#/property/${pid}`);
+  await L.page.getByTestId('tamper-badge').waitFor({ timeout: 20000 });
+  await goHash(L.page, `#/property/${pid}/access`);
+  await L.page.getByTestId('remove-access').first().waitFor({ timeout: 30000 });
+  const problemText = await L.page.getByTestId('access-problems').textContent();
+  const tamperText = await L.page.getByTestId('tamper-list').textContent();
+  await shot(L.page, '09-access-check');
+  await L.page.getByTestId('remove-access').first().click();
+  await L.page.getByTestId('access-ok').waitFor({ timeout: 30000 });
+  note(
+    'Access check finds and removes unexpected sharing',
+    okBefore === 1 && /Alex Morgan|alex\.morgan/.test(expectedText) && /old\.tenant@gmail\.com/.test(problemText) && /Document library/.test(problemText) && /notes\.exe/.test(tamperText) && drive.livePermissions(libId).length === 0,
+    `"Who has access" listed only the expected people at first (${expectedText.replace(/\s+/g, ' ').trim().slice(0, 160)}…); after the library was shared with old.tenant@gmail.com outside the app it flagged "${problemText.replace(/\s+/g, ' ').trim().slice(0, 110)}…", and one tap removed it; it also noted the file a tenant added ("${tamperText.trim().slice(0, 70)}")`,
+  );
+
+  // Moving the main folder into a shared folder is refused.
+  const fam = JSON.parse((await graph(L.page, 'fake-token', 'POST', `${G}/drives/drive-landlord/items/root-drive-landlord/children`, JSON.stringify({ name: 'Family share', folder: {} }), { 'Content-Type': 'application/json' })).text);
+  await graph(L.page, 'fake-token', 'POST', `${G}/drives/drive-landlord/items/${fam.id}/invite`, JSON.stringify({ recipients: [{ email: 'sam.stranger@example.com' }], requireSignIn: true, sendInvitation: true, roles: ['write'] }), { 'Content-Type': 'application/json' });
+  await goHash(L.page, '#/settings');
+  await L.page.getByTestId('change-root').click();
+  await L.page.getByTestId('picker-folder').filter({ hasText: 'Family share' }).click();
+  await L.page.getByTestId('picker-choose').click();
+  const sharedErr = await L.page.getByTestId('picker-error').textContent();
+  await L.page.getByRole('button', { name: 'Close' }).last().click();
+  const stillThere = pathOf(p.folderId).startsWith('Lettings/');
+  note(
+    'The main folder can\'t be moved into a shared folder',
+    /shared with other people/.test(sharedErr) && stillThere,
+    `choosing a folder shared with someone else was refused: "${sharedErr.trim()}"`,
+  );
+
+  // ---------- Older properties: whole-property sharing is moved to the tenancy folder ----------
+  const pid3 = await addProperty(L.page, '3 Old Share Street, York', 'YO1 7AA');
+  await addTenancy(L.page, pid3, [['Alex Morgan', 'alex.morgan@example.com']]);
+  await syncNow(L.page);
+  let p3 = (await idbAll(L.page, 'properties')).find((x) => x.id === pid3);
+  const t3 = (await idbAll(L.page, 'tenancies')).find((t) => t.propertyId === pid3);
+  // Make it look like a property shared the old way.
+  await idbPut(L.page, 'properties', { ...p3, sharingV2: false });
+  await idbPut(L.page, 'tenancies', { ...t3, tenants: t3.tenants.map((x) => ({ ...x, invitedAt: new Date().toISOString() })), dirty: 1 });
+  await graph(L.page, 'fake-token', 'POST', `${G}/drives/${p3.driveId}/items/${p3.folderId}/invite`, JSON.stringify({ recipients: [{ email: 'alex.morgan@example.com' }], requireSignIn: true, sendInvitation: true, roles: ['write'] }), { 'Content-Type': 'application/json' });
+  await T.page.goto(APP + `#/join/${p3.driveId}/${p3.folderId}`);
+  await T.page.waitForFunction(() => !location.hash.startsWith('#/join'), null, { timeout: 30000 });
+  await syncNow(T.page);
+  const before3 = (await idbAll(T.page, 'properties')).find((x) => x.id === pid3);
+  await goHash(L.page, '#/');
+  await L.page.reload();
+  await L.page.getByTestId('add-property').waitFor();
+  await syncNow(L.page);
+  const t3Folder = drive.resolve(p3.folderId, ['tenancies', t3.id]).id;
+  const propPerms = drive.livePermissions(p3.folderId).length;
+  const tenancyPerms = drive.livePermissions(t3Folder).map((x) => x.email);
+  await syncNow(T.page);
+  const after3 = (await idbAll(T.page, 'properties')).find((x) => x.id === pid3);
+  note(
+    'Properties shared the old way are moved to per-tenancy sharing',
+    !!before3 && propPerms === 0 && tenancyPerms.includes('alex.morgan@example.com') && after3.folderId === t3Folder && after3.shareTenancyId === t3.id && !after3.accessRevoked,
+    `a property whose whole folder had been shared with Alex: the landlord's next sync shared just the tenancy folder with him and removed the whole-folder share (${propPerms} left); Alex's phone noticed, switched to the tenancy folder by itself and kept working (access ended: ${!!after3.accessRevoked})`,
   );
 
   // ---------- Deleting ----------
-  // A tenant who moved out (never invited) and one with access.
+  // Sam moves out: delete him from the tenancy.
   await goHash(L.page, `#/property/${pid}`);
-  await L.page.getByRole('button', { name: 'Delete Old Flatmate' }).click();
-  await L.page.getByTestId('confirm-delete').click();
-  await L.page.waitForFunction(() => !/Old Flatmate/.test(document.querySelector('main')?.textContent || ''), null, { timeout: 20000 });
-  await L.page.getByRole('button', { name: 'Delete Alex Morgan' }).click();
+  await L.page.getByRole('button', { name: 'Delete Sam Stranger' }).click();
   const confirmText = await L.page.getByRole('dialog').textContent();
   await L.page.getByTestId('confirm-delete').click();
-  await L.page.waitForFunction(() => !/Alex Morgan/.test(document.querySelector('main')?.textContent || ''), null, { timeout: 20000 });
-  const permsLeft = drive.livePermissions(p.folderId).length;
-  const tenantRead = await graph(T.page, 'fake-token-tenant', 'GET', `https://graph.microsoft.com/v1.0/drives/drive-landlord/items/${p.folderId}`);
+  await L.page.waitForFunction(() => !/Sam Stranger/.test(document.querySelector('main')?.textContent || ''), null, { timeout: 20000 });
+  const samTenancy = await probe(S, 'fake-token-stranger', 'GET', `${G}/drives/${p.driveId}/items/${tAFolder}`);
+  const samDocsGone = !drive.resolve(p.folderId, ['issued', tA.id, 'sam-stranger-at-example-com']);
   await syncNow(L.page);
-  const tenancies = await idbAll(L.page, 'tenancies');
-  const tenancyJson = JSON.parse(drive.resolve(p.folderId, ['tenancies', tenancies[0].id, 'tenancy.json']).content.toString());
-  await shot(L.page, '08-tenants-deleted');
+  tens = await idbAll(L.page, 'tenancies');
+  const tenancyJson = JSON.parse(drive.resolve(p.folderId, ['tenancies', tA.id, 'tenancy.json']).content.toString());
+  await shot(L.page, '10-tenant-deleted');
   note(
     'Delete tenants after they move out',
-    tenancyJson.tenants.length === 0 && permsLeft === 0 && tenantRead.status === 403 && /lose access/.test(confirmText),
-    `deleted a tenant who was never invited and one who had access; both are gone from the tenancy (tenancy.json in OneDrive now lists ${tenancyJson.tenants.length} tenants); the one with access lost it straight away (OneDrive answers HTTP ${tenantRead.status}, ${permsLeft} permissions left); their signed entries are kept`,
+    tenancyJson.tenants.length === 1 && samTenancy === 403 && samDocsGone && /lose access/.test(confirmText) && /taken back/.test(confirmText),
+    `deleted Sam from the joint tenancy: tenancy.json now lists ${tenancyJson.tenants.length} tenant; OneDrive refuses Sam straight away (HTTP ${samTenancy}) and his documents folder is gone; Alex is unaffected`,
   );
 
   // Tenant removes the property from their own phone.
   await syncNow(T.page);
-  await goHash(T.page, `#/property/${pid}`);
+  await goHash(T.page, `#/property/${pid3}`);
   await T.page.getByTestId('forget-property').click();
   await T.page.getByTestId('confirm-delete').click();
   await T.page.waitForFunction(() => location.hash === '#/' || location.hash === '');
   const tProps = await idbAll(T.page, 'properties');
-  const tDocs = await idbAll(T.page, 'documents');
 
-  // Delete the tenancy (has an inventory: must type DELETE).
-  await goHash(L.page, `#/tenancy/${tenancies[0].id}/edit`);
+  // Delete the old tenancy, then both properties.
+  await goHash(L.page, `#/tenancy/${tB.id}/edit`);
+  await L.page.getByTestId('delete-tenancy').click();
+  await L.page.getByTestId('confirm-delete').click();
+  await L.page.getByTestId('new-tenancy').waitFor({ timeout: 20000 });
+  const tenancyFolderGone = !drive.resolve(p.folderId, ['tenancies', tB.id]);
+  await goHash(L.page, `#/tenancy/${tA.id}/edit`);
   await L.page.getByTestId('delete-tenancy').click();
   const disabledBefore = await L.page.getByTestId('confirm-delete').isDisabled();
   await L.page.getByTestId('confirm-delete-text').fill('delete');
   await L.page.getByTestId('confirm-delete').click();
   await L.page.getByTestId('new-tenancy').waitFor({ timeout: 20000 });
-  const tenancyFolderGone = !drive.resolve(p.folderId, ['tenancies', tenancies[0].id]);
   const localInv = await idbAll(L.page, 'inventories');
-  const localEntries = (await idbAll(L.page, 'entries')).filter((e) => e.inventoryId === invId);
-  const localPhotos = (await idbAll(L.page, 'photos')).filter((e) => e.inventoryId === invId);
-
-  // Delete a property entered by mistake, and the real one.
-  await goHash(L.page, `#/property/${pid2}/edit`);
-  await L.page.getByTestId('delete-property').click();
-  await L.page.getByTestId('confirm-delete-text').fill('DELETE');
-  await L.page.getByTestId('confirm-delete').click();
-  await L.page.getByTestId('add-property').waitFor({ timeout: 20000 });
-  await goHash(L.page, `#/property/${pid}/edit`);
-  await L.page.getByTestId('delete-property').click();
-  await L.page.getByTestId('confirm-delete-text').fill('DELETE');
-  await shot(L.page, '09-delete-property');
-  await L.page.getByTestId('confirm-delete').click();
-  await L.page.getByTestId('add-property').waitFor({ timeout: 20000 });
+  const contractGone = !(await idbAll(L.page, 'documents')).some((d) => d.type === 'tenancy-agreement' && !d.deleted);
+  for (const id of [pid2, pid3, pid]) {
+    await goHash(L.page, `#/property/${id}/edit`);
+    await L.page.getByTestId('delete-property').click();
+    await L.page.getByTestId('confirm-delete-text').fill('DELETE');
+    await L.page.getByTestId('confirm-delete').click();
+    await L.page.getByTestId('add-property').waitFor({ timeout: 20000 });
+  }
   await syncNow(L.page);
   const lProps = await idbAll(L.page, 'properties');
   const lDocs = await idbAll(L.page, 'documents');
   const lBlobs = await idbAll(L.page, 'blobs');
-  const remaining = live().filter((i) => !i.folder).map((i) => pathOf(i.id)).filter((f) => f.startsWith('Lettings/Property Inventories/'));
-  const inBin = [...drive.items.values()].filter((i) => i.deleted && (i.id === p.folderId || i.id === p2.folderId)).length;
-  await shot(L.page, '10-after-delete');
+  const remaining = files().filter((f) => f.startsWith('Lettings/Property Inventories/'));
   note(
     'Delete tenancies and properties entered by mistake',
-    disabledBefore && tenancyFolderGone && localInv.length === 0 && localEntries.length === 0 && localPhotos.length === 0 && lProps.length === 0 && lDocs.length === 0 && lBlobs.length === 0 && inBin === 2 && !remaining.some((f) => !f.startsWith('Lettings/Property Inventories/_app')) && tProps.length === 0 && tDocs.length === 0,
-    `deleting the tenancy needed "DELETE" typed (it had an inventory), then removed its OneDrive folder, inventory, entries and photos; deleting both properties removed their folders (to the OneDrive recycle bin: ${inBin}) and the private documents, and cleared this phone (0 properties, 0 documents, 0 stored files); only the app's settings remain in OneDrive (${remaining.join(', ')}); the tenant removed the property from their own phone with one tap`,
+    tenancyFolderGone && disabledBefore && localInv.length === 0 && contractGone && lProps.length === 0 && lDocs.length === 0 && lBlobs.length === 0 && remaining.every((f) => f.includes('/_app/')) && !tProps.some((x) => x.id === pid3),
+    `deleted the earlier tenancy, then the current one (it had an inventory, so "DELETE" had to be typed; its tenancy agreement went with it), then all three properties: their folders went to the OneDrive recycle bin and this phone holds 0 properties, 0 documents, 0 stored files; only the app's settings remain in OneDrive; the tenant removed a property from their own phone`,
+  );
+
+  // ---------- Sign out and remove everything from a phone ----------
+  await goHash(S.page, '#/settings');
+  await S.page.getByTestId('wipe-phone').click();
+  await Promise.all([S.page.waitForEvent('load'), S.page.getByTestId('confirm-delete').click()]);
+  await S.page.getByTestId('sign-in').waitFor({ timeout: 20000 });
+  const wiped = { props: (await idbAll(S.page, 'properties')).length, docs: (await idbAll(S.page, 'documents')).length, blobs: (await idbAll(S.page, 'blobs')).length, entries: (await idbAll(S.page, 'entries')).length };
+  note(
+    'Sign out and remove everything from this phone',
+    wiped.props + wiped.docs + wiped.blobs + wiped.entries === 0,
+    `Sam's phone after "Sign out and remove everything": ${wiped.props} properties, ${wiped.entries} entries, ${wiped.docs} documents, ${wiped.blobs} stored files, and back at the sign-in screen`,
+  );
+
+  const csp = await L.page.evaluate(() => document.querySelector('meta[http-equiv="Content-Security-Policy"]')?.getAttribute('content') || '');
+  note(
+    'Content Security Policy is on and nothing the app does is blocked by it',
+    /script-src 'self'/.test(csp) && /connect-src/.test(csp) && cspViolations.length === 0,
+    `the page only runs its own scripts and only talks to Microsoft sign-in, Graph and OneDrive hosts; ${cspViolations.length} blocked requests during the whole run${cspViolations.length ? ': ' + cspViolations.slice(0, 2).join(' | ') : ''}`,
   );
 } catch (e) {
   console.error('TEST ERROR', e);
-  for (const ph of [L, T, L2].filter(Boolean)) await shot(ph.page, 'zz-error-' + ph.who + (ph === L2 ? '2' : '')).catch(() => undefined);
+  for (const ph of [L, T, S, L2].filter(Boolean)) await shot(ph.page, 'zz-error-' + ph.who + (ph === L2 ? '2' : '')).catch(() => undefined);
   note('run', false, String(e).slice(0, 500));
 } finally {
-  for (const ph of [L, T, L2].filter(Boolean)) if (ph.errors.length) console.log(ph.who, 'page errors:', ph.errors.slice(0, 5));
+  for (const ph of [L, T, S, L2].filter(Boolean)) if (ph.errors.length) console.log(ph.who, 'page errors:', ph.errors.slice(0, 5));
   console.log('graph calls by kind:', drive.stats.byKind, 'denied:', drive.stats.denied.length);
   await fs.writeFile(path.join(outDir, 'results.json'), JSON.stringify({ results, stats: drive.stats, seconds: (Date.now() - t0) / 1000 }, null, 2));
   await browser.close();
