@@ -128,7 +128,17 @@ async function fetchSource(s, previous) {
     links = att.filter((a) => /pdf/i.test(a.content_type || '') || /\.pdf/i.test(a.url || '')).map((a) => abs(a.url, 'https://www.gov.uk'));
     if (!links.length) for (const d of api.details?.documents || []) links.push(...pdfLinks(String(d), 'https://www.gov.uk', s.pdf));
   }
-  if (!links.length) links = pdfLinks(await get(s.page), s.page, s.pdf);
+  if (!links.length) {
+    // gov.scot lists a publication's files on its page and on a /documents/ page.
+    for (const url of [s.page, s.page.replace(/\/?$/, '/documents/')]) {
+      const html = await get(url).catch((e) => `ERROR ${e.message}`);
+      links = pdfLinks(html, url, s.pdf);
+      if (links.length) break;
+      const t = /<title>([^<]*)/i.exec(html)?.[1]?.trim();
+      const bin = [...html.matchAll(/binaries\/content\/documents[^"'\s>]*/gi)].slice(0, 3).map((m) => m[0]);
+      console.log(`  ${url}: ${html.length} chars, title "${t}", binaries links: ${bin.join(' | ') || 'none'}`);
+    }
+  }
   if (!links.length) throw new Error(`No PDF link found on ${s.page}`);
   const bytes = await get(links[0], 'bytes');
   if (bytes.subarray(0, 5).toString() !== '%PDF-') throw new Error(`Not a PDF: ${links[0]}`);
