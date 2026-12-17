@@ -28,7 +28,7 @@ const SOURCES = [
     type: 'easy-read-notes',
     rules: 'scotland',
     title: 'Easy Read Notes for the model private residential tenancy agreement',
-    note: 'Give with the Scottish Government model private residential tenancy agreement, by the day the tenancy starts.',
+    note: 'Give with the Scottish Government model private residential tenancy agreement, by the day the tenancy starts. Saved from gov.scot as a PDF.',
     forNewTenancy: 'model',
     page: 'https://www.gov.scot/publications/private-residential-tenancy-model-agreement-easy-read-notes/',
     pdf: /easy[^"']*read[^"']*\.pdf/i,
@@ -39,7 +39,7 @@ const SOURCES = [
     type: 'easy-read-notes',
     rules: 'scotland',
     title: 'Private residential tenancy statutory terms: Supporting Notes',
-    note: "Give with a private residential tenancy agreement that isn't the model agreement, by the day the tenancy starts.",
+    note: "Give with a private residential tenancy agreement that isn't the model agreement, by the day the tenancy starts. Saved from gov.scot as a PDF.",
     forNewTenancy: 'own',
     page: 'https://www.gov.scot/publications/private-residential-tenancy-statutory-terms-supporting-notes-2/',
     pdf: /(supporting|statutory)[^"']*\.pdf/i,
@@ -146,7 +146,29 @@ async function viaBrowser(s, previous) {
         /* navigating: try again */
       }
     }
-    const finalUrl = page.url();
+    // "Supporting documents" opens a panel with the publication's PDF; open it and read the links again.
+    try {
+      const opened = await page.evaluate(() => {
+        const el = [...document.querySelectorAll('a,button,summary')].find((e) => /supporting documents/i.test(e.textContent || ''));
+        if (!el) return false;
+        el.click();
+        return true;
+      });
+      if (opened) {
+        await new Promise((r) => setTimeout(r, 3000));
+        if (!/supporting/i.test(page.url())) {
+          links = links.concat(await page.$$eval('a[href]', (as) => as.map((a) => ({ href: a.href, text: (a.textContent || '').trim() }))));
+          html += await page.content();
+        } else {
+          links = links.concat(await page.$$eval('a[href]', (as) => as.map((a) => ({ href: a.href, text: (a.textContent || '').trim() }))));
+          html += await page.content();
+          await page.goBack({ waitUntil: 'networkidle2' }).catch(() => undefined);
+        }
+      }
+    } catch {
+      /* fall through */
+    }
+    const finalUrl = page.url().replace(/supporting-documents\/?$/, '');
     const pdfs = [
       ...links.filter((l) => /\.pdf(\?|$)/i.test(l.href) && /binaries/i.test(l.href)),
       ...pdfLinks(html, finalUrl).filter((h) => /binaries/i.test(h)).map((href) => ({ href, text: '' })),
@@ -177,15 +199,35 @@ async function viaBrowser(s, previous) {
       await page.goto(u, { waitUntil: 'networkidle2', timeout: 90_000 });
       texts.push(await page.$eval('main', (m) => m.innerText).catch(() => page.evaluate(() => document.body.innerText)));
     }
-    const textHash = sha(texts.join('\n'));
+    const textHash = sha('print-v2\n' + texts.join('\n')); // bump the prefix when the print layout changes
     if (previous && previous.textHash === textHash) return { unchanged: true };
-    const merged = await PDFDocument.create();
-    for (const u of urls) {
+    // Join every section's content (without the site's header, menus and cookie banner) into one document.
+    const parts = [];
+    for (const [i, u] of urls.entries()) {
       await page.goto(u, { waitUntil: 'networkidle2', timeout: 90_000 });
-      const one = await PDFDocument.load(await page.pdf({ format: 'A4', printBackground: true, margin: { top: '15mm', bottom: '15mm', left: '12mm', right: '12mm' } }));
-      for (const pg of await merged.copyPages(one, one.getPageIndices())) merged.addPage(pg);
+      parts.push(
+        await page.evaluate((first) => {
+          const root = document.querySelector('.ds_layout__content') || document.querySelector('main') || document.body;
+          const c = root.cloneNode(true);
+          c.querySelectorAll('nav, .ds_contents-nav, .ds_sequential-nav, .ds_page-header, .ds_cookie-notification, script, style, form, button, .ds_back-to-top, .ds_feedback, aside').forEach((e) => e.remove());
+          const title = first ? `<h1>${document.querySelector('h1')?.textContent || ''}</h1>` : '';
+          c.querySelectorAll('a[href]').forEach((a) => a.setAttribute('href', a.href));
+          return title + c.innerHTML;
+        }, i === 0),
+      );
     }
-    return { bytes: Buffer.from(await merged.save()), sourceUrl: finalUrl, textHash };
+    const css = `body{font-family:Arial,Helvetica,sans-serif;font-size:11pt;line-height:1.45;color:#111}h1{font-size:20pt}h2{font-size:15pt;margin-top:1.4em;break-after:avoid}h3{font-size:12.5pt;break-after:avoid}a{color:#0b4f9c}table{border-collapse:collapse}td,th{border:1px solid #999;padding:4px}img{max-width:100%}`;
+    await page.setContent(`<!doctype html><html lang="en-GB"><head><meta charset="utf-8"><title>${s.title}</title><style>${css}</style></head><body>${parts.join('<hr>')}<hr><p style="font-size:9pt">Source: ${finalUrl} · ${OGL}</p></body></html>`, { waitUntil: 'load' });
+    const bytes = await page.pdf({
+      format: 'A4',
+      printBackground: true,
+      displayHeaderFooter: true,
+      headerTemplate: `<div style="font-size:7pt;width:100%;padding:0 12mm;color:#555">${s.title}</div>`,
+      footerTemplate: '<div style="font-size:7pt;width:100%;padding:0 12mm;color:#555;text-align:right">Page <span class="pageNumber"></span> of <span class="totalPages"></span></div>',
+      margin: { top: '18mm', bottom: '16mm', left: '14mm', right: '14mm' },
+    });
+    void PDFDocument;
+    return { bytes: Buffer.from(bytes), sourceUrl: finalUrl, textHash };
   } finally {
     await browser.close();
   }
