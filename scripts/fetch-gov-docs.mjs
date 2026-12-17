@@ -133,9 +133,25 @@ async function viaBrowser(s, previous) {
   try {
     const page = await browser.newPage();
     await page.goto(s.page, { waitUntil: 'networkidle2', timeout: 90_000 });
+    // The page may redirect itself once loaded; read it when it has settled.
+    let links = [];
+    let html = '';
+    for (let i = 0; i < 5; i++) {
+      await new Promise((r) => setTimeout(r, 2000));
+      try {
+        links = await page.$$eval('a[href]', (as) => as.map((a) => ({ href: a.href, text: (a.textContent || '').trim() })));
+        html = await page.content();
+        break;
+      } catch {
+        /* navigating: try again */
+      }
+    }
     const finalUrl = page.url();
-    const links = await page.$$eval('a[href]', (as) => as.map((a) => ({ href: a.href, text: (a.textContent || '').trim() })));
-    const pdfs = links.filter((l) => /\.pdf(\?|$)/i.test(l.href) && /binaries/i.test(l.href));
+    const pdfs = [
+      ...links.filter((l) => /\.pdf(\?|$)/i.test(l.href) && /binaries/i.test(l.href)),
+      ...pdfLinks(html, finalUrl).filter((h) => /binaries/i.test(h)).map((href) => ({ href, text: '' })),
+    ];
+    console.log(`  ${finalUrl}: ${links.length} links, PDFs: ${pdfs.map((p) => p.href.split('/').pop()).join(', ') || 'none'}`);
     const pick = pdfs.find((l) => s.pdf.test(l.href)) || pdfs[0];
     if (pick) {
       const b64 = await page.evaluate(async (u) => {
