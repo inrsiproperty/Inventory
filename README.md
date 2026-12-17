@@ -135,6 +135,13 @@ Everything works with no signal. The cloud icon at the top of each screen shows 
 - **Email tenants** sends each tenant only the documents issued to them, from your own email (files too big to attach are listed instead).
 - A checklist for England or Scotland (picked from the postcode, changeable). A starting list, not legal advice.
 
+**Official documents, kept up to date automatically.** Every new tenancy gets the latest official documents, issued to everyone on it, with the version recorded:
+- England: *Assured periodic tenancies: a guide for tenants* (GOV.UK's current guidance; How to Rent is now only kept for older cases).
+- Scotland: the *Easy Read Notes* (model agreement) or the *Supporting Notes* (your own agreement), as set in Settings → Official documents.
+- The *Renters' Rights Act Information Sheet 2026* is available to add by hand (it's only for tenancies that started before 1 May 2026).
+
+How it works: browsers can't download from GOV.UK or gov.scot directly, so a GitHub Action (`scripts/fetch-gov-docs.mjs`, part of the deploy workflow) checks them **every day at 05:17 UTC**, saves any new version in `public/gov-docs/` with a `manifest.json` (version date, SHA-256, source), and republishes the app. If a site can't be read, the last good copy is kept. The Documents page shows, for each running tenancy, whether it has the latest version, with **Give new version** when something changes (the old copy stays in your library as a record and is taken back from tenants). Turn the automatic adding off in Settings. Crown copyright, reused under the Open Government Licence v3.0.
+
 ## Sharing, security and privacy
 
 **Who can see what in your OneDrive**

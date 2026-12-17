@@ -82,7 +82,7 @@ html = html
   .replace('<script type="module" src="/src/main.tsx"></script>', '<script type="module" src="./assets/app.js"></script>')
   .replace('</head>', '  <link rel="stylesheet" href="./assets/app.css" />\n    <link rel="manifest" href="./manifest.webmanifest" />\n  </head>');
 await fs.writeFile(path.join(out, 'index.html'), html);
-for (const f of await fs.readdir(path.join(root, 'public'))) await fs.copyFile(path.join(root, 'public', f), path.join(out, f));
+await fs.cp(path.join(root, 'public'), out, { recursive: true }); // includes gov-docs/ (official documents)
 await fs.writeFile(
   path.join(out, 'manifest.webmanifest'),
   JSON.stringify({ name: 'Inventory App', short_name: 'Inventory', start_url: './', display: 'standalone', icons: [{ src: 'icon-192.png', sizes: '192x192', type: 'image/png' }] }),

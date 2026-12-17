@@ -22,6 +22,7 @@ import {
 import { retryEmailsNeedingConsent } from '../lib/email';
 import { updateProperty } from '../lib/actions';
 import { describeIssue, issueState, lower, recipients } from '../lib/sharing';
+import { addGovDoc, govDocsFor, govManifest, govStatus, versionDate, type GovManifest } from '../lib/govdocs';
 import type { DocReceipt, DocRules, DocType, IssueRule, PropertyDocument, Tenancy } from '../lib/types';
 import { formatDate, formatDateTime, plural } from '../lib/util';
 
@@ -156,6 +157,11 @@ export function DocumentsScreen({ propertyId }: { propertyId: string }) {
   }, [propertyId]);
   const [adding, setAdding] = useState<{ type: DocType; tenancyId?: string } | null>(null);
   const [open, setOpen] = useState<string | null>(null);
+  const [gov, setGov] = useState<GovManifest | null | undefined>(undefined);
+  const [govBusy, setGovBusy] = useState<string | null>(null);
+  useEffect(() => {
+    void govManifest().then(setGov);
+  }, []);
   const [emailing, setEmailing] = useState(false);
   const [err, setErr] = useState<string>();
   const { toast } = useUI();
@@ -303,6 +309,61 @@ export function DocumentsScreen({ propertyId }: { propertyId: string }) {
             )}
             <p className="text-xs text-slate-500 mt-2">
               A starting list, not legal advice. Rules change, so check GOV.UK or mygov.scot for what applies to your tenancy. {missing.length ? `${missing.length} not added yet.` : ''}
+            </p>
+          </Card>
+        )}
+
+        {landlord && gov !== undefined && (
+          <Card className="mb-2" data-testid="gov-docs">
+            <p className="font-semibold">Official documents ({CHECKLISTS[rules].label})</p>
+            {!gov ? (
+              <p className="text-sm text-slate-600 dark:text-slate-400">Connect to the internet to see the latest official documents.</p>
+            ) : !govDocsFor(p, gov).length ? (
+              <p className="text-sm text-slate-600 dark:text-slate-400">None for this property's rules.</p>
+            ) : (
+              <ul className="mt-2 space-y-3">
+                {govDocsFor(p, gov).map((g) => (
+                  <li key={g.key} data-testid="gov-doc">
+                    <p className="text-sm font-semibold">{g.title}</p>
+                    <p className="text-xs text-slate-600 dark:text-slate-400">
+                      {versionDate(g) ? `Version of ${formatDate(versionDate(g))}` : 'Latest version'} · {g.note}
+                    </p>
+                    {govStatus(g, tenancies, docs).map((x) => (
+                      <div key={x.tenancy.id} className="flex items-center justify-between gap-2 mt-1 text-sm">
+                        <span className={x.state === 'current' ? 'text-green-800 dark:text-green-300' : x.state === 'older' ? 'text-amber-800 dark:text-amber-200 font-semibold' : 'text-slate-600 dark:text-slate-400'}>
+                          {x.state === 'current' ? '✔ ' : x.state === 'older' ? '⚠ ' : '○ '}
+                          {x.tenancy.tenants.map((y) => y.name.split(' ')[0] || y.email).join(', ') || 'Tenancy'}
+                          {x.state === 'current' ? ': has the latest' : x.state === 'older' ? ': has an older version' : ': not given'}
+                        </span>
+                        {x.state !== 'current' && (
+                          <Button
+                            kind="ghost"
+                            className="!min-h-9 !px-2 text-sm"
+                            disabled={govBusy === g.key + x.tenancy.id}
+                            data-testid="add-gov-doc"
+                            onClick={async () => {
+                              setGovBusy(g.key + x.tenancy.id);
+                              try {
+                                await addGovDoc(x.tenancy, g);
+                                toast(`${g.title} added and issued`);
+                              } catch (e) {
+                                setErr(e instanceof Error ? e.message : 'Could not add');
+                              } finally {
+                                setGovBusy(null);
+                              }
+                            }}
+                          >
+                            {x.state === 'older' ? 'Give new version' : 'Add'}
+                          </Button>
+                        )}
+                      </div>
+                    ))}
+                  </li>
+                ))}
+              </ul>
+            )}
+            <p className="text-xs text-slate-500 mt-2">
+              Checked daily on GOV.UK and gov.scot. New tenancies get the latest ones automatically (Settings). Crown copyright, Open Government Licence v3.0.
             </p>
           </Card>
         )}

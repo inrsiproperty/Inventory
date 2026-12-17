@@ -89,7 +89,9 @@ export interface TenancyInput {
 export async function createTenancy(propertyId: string, input: TenancyInput): Promise<string> {
   await assertLandlord(propertyId);
   const id = uuid();
-  const t: Tenancy = { id, propertyId, ...input, status: 'active', createdAt: nowIso(), dirty: 1 };
+  const settings = await getSettings();
+  // The latest official documents (GOV.UK / gov.scot) are added at the next sync, if that's switched on.
+  const t: Tenancy = { id, propertyId, ...input, status: 'active', createdAt: nowIso(), govDocs: settings.autoGovDocs === false ? undefined : 'pending', dirty: 1 };
   await db.tenancies.put(t);
   localChange();
   return id;

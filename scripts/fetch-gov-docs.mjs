@@ -50,7 +50,7 @@ const SOURCES = [
     type: 'tenant-guide',
     rules: 'england',
     title: 'Assured periodic tenancies: a guide for tenants',
-    note: 'The government guide for tenancies in England from 1 May 2026 (it replaced How to Rent). Saved from GOV.UK as a PDF.',
+    note: "The government's current guidance for tenants in England from 1 May 2026 (How to Rent is now only kept for older cases). Saved from GOV.UK as a PDF.",
     forNewTenancy: true,
     api: 'https://www.gov.uk/api/content/assured-periodic-tenancies-tenants',
     print: 'https://www.gov.uk/assured-periodic-tenancies-tenants/print',
@@ -185,7 +185,10 @@ async function viaBrowser(s, previous) {
       }, pick.href);
       const bytes = Buffer.from(b64, 'base64');
       if (bytes.subarray(0, 5).toString() !== '%PDF-') throw new Error(`Not a PDF: ${pick.href}`);
-      return { bytes, sourceUrl: pick.href };
+      // gov.scot shows "Last updated: 9 October 2026" on the publication page.
+      const upd = /Last updated:?\s*(?:<[^>]+>\s*)*(\d{1,2} [A-Z][a-z]+ \d{4})/.exec(html)?.[1];
+      const updatedAt = upd && !Number.isNaN(Date.parse(`${upd} 12:00 UTC`)) ? new Date(`${upd} 12:00 UTC`).toISOString() : undefined;
+      return { bytes, sourceUrl: pick.href, updatedAt };
     }
     // A web-only publication: its sections are /pages/N/.
     const base = finalUrl.replace(/pages\/\d+\/?$/, '').replace(/\/?$/, '/');

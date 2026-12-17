@@ -3,6 +3,7 @@ import { applyStructureOp, lockIfComplete } from './actions';
 import { activeAccount, authConfigured, getToken } from './auth';
 import { forgetRootPointerCheck, rootPath, rootTarget } from './root';
 import { DOC_META_RE, RECEIPT_RE, docBlob, docFileName, docPlace, receiptFileName } from './documents';
+import { addPendingGovDocs } from './govdocs';
 import { migrateSharing, noteTamper, pullMyDocs, pushIssued, sharedTenancies, writePropertyCopy } from './sharing';
 import { currentUser, db, forRemote, getSettings } from './db';
 import { pushEmails } from './email';
@@ -864,6 +865,7 @@ async function cycle() {
     await pushFiles();
     await pushEntries();
     await pushExports();
+    await addPendingGovDocs();
     await pushDocuments();
     await pushReceipts();
     for (const p of await db.properties.toArray()) await migrateSharing(p);

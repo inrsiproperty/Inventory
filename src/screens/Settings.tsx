@@ -174,6 +174,32 @@ export function SettingsScreen() {
           <p className="text-sm text-slate-600 dark:text-slate-400 mt-2">2560px is about 0.5 to 1.5 MB per photo; every photo is kept under 2 MB.</p>
         </Card>
 
+        <SectionTitle>Official documents</SectionTitle>
+        <Card>
+          <p className="font-semibold mb-2">Add the latest official documents to each new tenancy</p>
+          <div className="grid grid-cols-2 gap-2 mb-3">
+            <Chip selected={settings.autoGovDocs !== false} onClick={() => save({ autoGovDocs: true })}>
+              On
+            </Chip>
+            <Chip selected={settings.autoGovDocs === false} onClick={() => save({ autoGovDocs: false })}>
+              Off
+            </Chip>
+          </div>
+          <p className="text-sm text-slate-600 dark:text-slate-400 mb-3">
+            England: the government guide for tenants. Scotland: the notes that go with the tenancy agreement. Fetched daily from GOV.UK and gov.scot, issued to
+            everyone on the tenancy, with the version recorded.
+          </p>
+          <p className="font-semibold mb-2">In Scotland, your tenancy agreements are</p>
+          <div className="grid grid-cols-1 gap-2">
+            <Chip selected={(settings.scotAgreement || 'model') === 'model'} onClick={() => save({ scotAgreement: 'model' })}>
+              The Scottish Government model agreement (Easy Read Notes)
+            </Chip>
+            <Chip selected={settings.scotAgreement === 'own'} onClick={() => save({ scotAgreement: 'own' })}>
+              My own agreement (Supporting Notes)
+            </Chip>
+          </div>
+        </Card>
+
         <SectionTitle>Emailing tenants</SectionTitle>
         <Card>
           <p className="font-semibold mb-2">Email the signed PDF to tenants when an inventory locks</p>

@@ -344,10 +344,11 @@ try {
     /Tenancy agreement/.test(contractOnCard) &&
       !/Old Tenant/.test(contractPicker) &&
       byType('tenancy-agreement').tenancyId === tA.id &&
-      lib.filter((f) => !f.endsWith('.json')).length === 4 &&
+      lib.filter((f) => !f.endsWith('.json')).length === 5 &&
       alexFiles.some((f) => f.endsWith('Tenancy agreement - Gillygate.pdf')) &&
       alexFiles.some((f) => f.endsWith('Gas Safe 2026.pdf')) &&
       alexFiles.some((f) => f.endsWith('Right to Rent - Alex.pdf')) &&
+      alexFiles.some((f) => /Assured periodic tenancies/.test(f)) &&
       samFiles.some((f) => f.endsWith('Gas Safe 2026.pdf')) &&
       samFiles.some((f) => f.endsWith('Tenancy agreement - Gillygate.pdf')) &&
       !samFiles.some((f) => /Right to Rent|EICR/.test(f)) &&
@@ -356,7 +357,41 @@ try {
       badges.includes('soon') &&
       badges.includes('expired') &&
       byType('gas-safety').sha256?.length === 64,
-    `tenancy agreement added on the tenancy's own card ("${contractOnCard.trim()}") and offered only to that tenancy; gas certificate to everyone on it, Right to Rent check to Alex only, EICR kept private ("${issuedText}"). OneDrive: all 4 originals in the landlord's library; Alex's folder holds ${alexFiles.filter((f) => !f.endsWith('.json')).length} copies (agreement, gas, his Right to Rent), Sam's holds ${samFiles.filter((f) => !f.endsWith('.json')).length} (agreement, gas), the earlier tenant's holds none; every file has a SHA-256 fingerprint; expiry warnings shown`,
+    `tenancy agreement added on the tenancy's own card ("${contractOnCard.trim()}") and offered only to that tenancy; gas certificate to everyone on it, Right to Rent check to Alex only, EICR kept private ("${issuedText}"). OneDrive: all 5 originals (including the official tenant guide added automatically) in the landlord's library; Alex's folder holds ${alexFiles.filter((f) => !f.endsWith('.json')).length} copies (agreement, guide, gas, his Right to Rent), Sam's holds ${samFiles.filter((f) => !f.endsWith('.json')).length} (agreement, guide, gas), the earlier tenant's holds none; every file has a SHA-256 fingerprint; expiry warnings shown`,
+  );
+
+  // ---------- Official documents fetched from GOV.UK / gov.scot ----------
+  const manifest = JSON.parse(await fs.readFile(path.join(dist, 'gov-docs', 'manifest.json'), 'utf8'));
+  const engGuide = manifest.docs.find((g) => g.key === 'eng-apt-tenant-guide');
+  const guideDoc = docs.find((d) => d.govKey === 'eng-apt-tenant-guide' && d.tenancyId === tA.id);
+  const guideBytes = drive.resolve(p.folderId, ['documents', guideDoc.storedName])?.content;
+  const guideSha = guideBytes && (await import('node:crypto')).createHash('sha256').update(guideBytes).digest('hex');
+  const oldTenancyGuide = docs.some((d) => d.govKey && d.tenancyId === tB.id);
+  await goHash(L.page, `#/property/${pid}/documents`);
+  await L.page.getByTestId('gov-docs').waitFor();
+  const govCard1 = await L.page.getByTestId('gov-docs').textContent();
+  await shot(L.page, '06b-official-documents');
+  // GOV.UK publishes a new version: the card says so and one tap gives it to the tenancy.
+  const newer = { ...manifest, docs: manifest.docs.map((g) => (g.key === 'eng-apt-tenant-guide' ? { ...g, version: '2027-01-15T09:00:00+00:00', updatedAt: '2027-01-15T09:00:00+00:00' } : g)) };
+  await fs.writeFile(path.join(dist, 'gov-docs', 'manifest.json'), JSON.stringify(newer));
+  await L.page.reload();
+  await L.page.getByTestId('gov-docs').waitFor();
+  const govCard2 = await L.page.getByTestId('gov-docs').textContent();
+  await L.page.getByTestId('gov-doc').filter({ hasText: 'Assured periodic' }).getByTestId('add-gov-doc').first().click();
+  await L.page.waitForFunction(() => /has the latest/.test(document.querySelector('[data-testid=gov-docs]')?.textContent || ''), null, { timeout: 20000 });
+  const guides = (await idbAll(L.page, 'documents')).filter((d) => d.govKey === 'eng-apt-tenant-guide' && d.tenancyId === tA.id);
+  await fs.writeFile(path.join(dist, 'gov-docs', 'manifest.json'), JSON.stringify(manifest)); // put the real one back
+  // A Scottish property gets the Scottish notes instead.
+  const pidScot = await addProperty(L.page, '2/1, 40 Paisley Road West, Glasgow', 'G51 1HQ');
+  await addTenancy(L.page, pidScot, [['Morag Scot', 'morag@example.com']]);
+  await syncNow(L.page);
+  const scotDocs = (await idbAll(L.page, 'documents')).filter((d) => d.propertyId === pidScot);
+  note(
+    'The latest official documents are added to each new tenancy',
+    guideDoc && guideDoc.govVersion === engGuide.version && guideDoc.issue?.[0]?.tenancyId === tA.id && guideSha === engGuide.sha256 &&
+      !oldTenancyGuide && /has the latest/.test(govCard1) && /older version/.test(govCard2) && guides.length === 2 && guides.find((d) => d.govVersion === '2027-01-15T09:00:00+00:00')?.issue?.length === 1 && guides.find((d) => d.govVersion !== '2027-01-15T09:00:00+00:00')?.issue?.length === 0 &&
+      scotDocs.length === 1 && scotDocs[0].govKey === 'scot-easy-read-notes' && !scotDocs.some((d) => d.type === 'tenant-guide'),
+    `new tenancy in York got "${engGuide.title}" (GOV.UK version of ${engGuide.updatedAt?.slice(0, 10)}, identical to the copy fetched from GOV.UK, issued to everyone on it); the ended tenancy got nothing; when a newer version appeared the Documents page said "older version" and one tap gave the tenancy the new one (the old copy is kept in the library as a record and taken back from the tenants); a new Glasgow tenancy got "${scotDocs[0]?.title}" from gov.scot instead`,
   );
 
   // ---------- Send to the joint tenants; each joins ----------
@@ -393,8 +428,8 @@ try {
   };
   note(
     'Each tenant only reaches their own tenancy and their own documents, read-only',
-    tDocs.length === 3 &&
-      sDocs.length === 2 &&
+    tDocs.length === 4 &&
+      sDocs.length === 3 &&
       !sDocs.some((d) => d.type === 'right-to-rent') &&
       checks.alexPropertyFolder === 403 &&
       checks.alexLibrary === 403 &&
@@ -446,7 +481,7 @@ try {
   const samFiles2 = files().filter((f) => f.startsWith(samDir));
   note(
     'Un-issuing takes a document back from one tenant',
-    sDocs2.length === 1 && sDocs2[0].type === 'tenancy-agreement' && !samFiles2.some((f) => f.includes('Gas Safe')),
+    sDocs2.length === 2 && sDocs2.every((d) => ['tenancy-agreement', 'tenant-guide'].includes(d.type)) && !samFiles2.some((f) => f.includes('Gas Safe')),
     `after the landlord switched the gas certificate to "Alex only", its copy left Sam's folder and Sam's phone now lists only: ${sDocs2.map((d) => d.title).join(', ')}`,
   );
 
@@ -465,7 +500,7 @@ try {
   const names = (m) => (m?.attachments || []).map((a) => a.name).sort();
   note(
     'Emailing documents sends each tenant only their own',
-    names(toAlex).length === 3 && names(toSam).join() === 'Tenancy agreement - Gillygate.pdf' && !drive.mail.some((m) => m.to.length > 1) && Buffer.compare(toAlex.attachments.find((a) => a.name === 'Gas Safe 2026.pdf').bytes, gas) === 0,
+    names(toAlex).length === 4 && names(toSam).length === 2 && names(toSam).includes('Tenancy agreement - Gillygate.pdf') && !names(toSam).some((n) => /Right to Rent|Gas/.test(n)) && !drive.mail.some((m) => m.to.length > 1) && Buffer.compare(toAlex.attachments.find((a) => a.name === 'Gas Safe 2026.pdf').bytes, gas) === 0,
     `one email per tenant: Alex got ${names(toAlex).join(', ')}; Sam got ${names(toSam).join(', ')}; nobody was sent someone else's Right to Rent check`,
   );
 
@@ -580,7 +615,7 @@ try {
   await L.page.getByTestId('new-tenancy').waitFor({ timeout: 20000 });
   const localInv = await idbAll(L.page, 'inventories');
   const contractGone = !(await idbAll(L.page, 'documents')).some((d) => d.type === 'tenancy-agreement' && !d.deleted);
-  for (const id of [pid2, pid3, pid]) {
+  for (const id of [pid2, pid3, pid, pidScot]) {
     await goHash(L.page, `#/property/${id}/edit`);
     await L.page.getByTestId('delete-property').click();
     await L.page.getByTestId('confirm-delete-text').fill('DELETE');

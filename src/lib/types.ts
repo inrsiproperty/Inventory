@@ -105,6 +105,8 @@ export interface Tenancy {
   depositRef?: string;
   status: 'active' | 'ended';
   createdAt: string;
+  /** Official documents: 'pending' = add the latest ones at the next sync; 'done' = added */
+  govDocs?: 'pending' | 'done';
   // local
   /** OneDrive id of tenancies/{id}/, the folder shared with this tenancy's tenants */
   folderId?: string;
@@ -339,6 +341,8 @@ export interface AppSettings {
   key: 'app';
   dateStamp: boolean;
   emailSignedPdf?: boolean; // default on: email the signed PDF to tenants when it locks
+  autoGovDocs?: boolean; // default on: add the latest official documents to each new tenancy
+  scotAgreement?: 'model' | 'own'; // Scotland: which notes go with the tenancy agreement (default model)
   maxEdge: number;
   jpegQuality: number;
   templates: RoomTemplate[];
@@ -370,6 +374,7 @@ export type DocType =
   | 'epc'
   | 'pat'
   | 'how-to-rent'
+  | 'tenant-guide'
   | 'rra-info-sheet'
   | 'easy-read-notes'
   | 'deposit'
@@ -406,6 +411,9 @@ export interface PropertyDocument {
   sha256?: string;
   /** Tenant: when it was issued to them */
   issuedAt?: string;
+  /** An official document fetched automatically (key in gov-docs/manifest.json) and its version */
+  govKey?: string;
+  govVersion?: string;
   createdAt: string;
   createdBy: string;
   updatedAt: string;
