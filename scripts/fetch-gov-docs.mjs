@@ -1,0 +1,191 @@
+// Fetches the latest official tenancy documents from GOV.UK and gov.scot and saves them in
+// public/gov-docs/ with a manifest.json, so the app can add them to new tenancies.
+// Runs on GitHub Actions (daily and on every deploy). Browsers can't fetch these sites directly
+// (no CORS), so the app reads the copies published with the app instead.
+//
+// Content is Crown copyright, reused under the Open Government Licence v3.0.
+// A source that fails keeps its last good copy, so a broken page never removes a document.
+
+import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+
+const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+const outDir = path.join(root, 'public', 'gov-docs');
+const UA = 'InventoryApp-GovDocs/1.0 (+https://github.com/inrsiproperty/Inventory)';
+const OGL = 'Contains public sector information licensed under the Open Government Licence v3.0.';
+
+/**
+ * forNewTenancy: true = add to every new tenancy under these rules;
+ * 'model' / 'own' = Scotland: depends on whether the Scottish Government model agreement is used.
+ * false = available to add by hand (e.g. only for older tenancies).
+ */
+const SOURCES = [
+  {
+    key: 'scot-easy-read-notes',
+    type: 'easy-read-notes',
+    rules: 'scotland',
+    title: 'Easy Read Notes for the model private residential tenancy agreement',
+    note: 'Give with the Scottish Government model private residential tenancy agreement, by the day the tenancy starts.',
+    forNewTenancy: 'model',
+    page: 'https://www.gov.scot/publications/private-residential-tenancy-model-agreement-easy-read-notes/',
+    pdf: /easy-read-notes[^"']*\.pdf/i,
+  },
+  {
+    key: 'scot-supporting-notes',
+    type: 'easy-read-notes',
+    rules: 'scotland',
+    title: 'Private residential tenancy statutory terms: Supporting Notes',
+    note: "Give with a private residential tenancy agreement that isn't the model agreement, by the day the tenancy starts.",
+    forNewTenancy: 'own',
+    page: 'https://www.gov.scot/publications/private-residential-tenancy-statutory-terms-supporting-notes-2/',
+    pdf: /supporting-notes[^"']*\.pdf/i,
+  },
+  {
+    key: 'eng-apt-tenant-guide',
+    type: 'tenant-guide',
+    rules: 'england',
+    title: 'Assured periodic tenancies: a guide for tenants',
+    note: 'The government guide for tenancies in England from 1 May 2026 (it replaced How to Rent). Saved from GOV.UK as a PDF.',
+    forNewTenancy: true,
+    api: 'https://www.gov.uk/api/content/assured-periodic-tenancies-tenants',
+    print: 'https://www.gov.uk/assured-periodic-tenancies-tenants/print',
+    page: 'https://www.gov.uk/assured-periodic-tenancies-tenants',
+  },
+  {
+    key: 'eng-rra-info-sheet',
+    type: 'rra-info-sheet',
+    rules: 'england',
+    title: "The Renters' Rights Act Information Sheet 2026",
+    note: 'Only for tenancies that started before 1 May 2026 with a written agreement.',
+    forNewTenancy: false,
+    api: 'https://www.gov.uk/api/content/government/publications/the-renters-rights-act-information-sheet-2026',
+    page: 'https://www.gov.uk/government/publications/the-renters-rights-act-information-sheet-2026',
+    pdf: /\.pdf/i,
+  },
+];
+
+async function get(url, as = 'text') {
+  const r = await fetch(url, { headers: { 'User-Agent': UA, Accept: as === 'json' ? 'application/json' : '*/*' }, redirect: 'follow' });
+  if (!r.ok) throw new Error(`${r.status} ${url}`);
+  return as === 'json' ? r.json() : as === 'bytes' ? Buffer.from(await r.arrayBuffer()) : r.text();
+}
+
+const sha = (b) => createHash('sha256').update(b).digest('hex');
+const abs = (href, base) => new URL(href.replace(/&amp;/g, '&'), base).toString();
+
+/** All PDF links on a page (GOV.UK assets or gov.scot binaries). */
+function pdfLinks(html, base, match) {
+  const out = [];
+  for (const m of html.matchAll(/href\s*=\s*["']([^"']+)["']/gi)) {
+    const href = m[1];
+    if (!/\.pdf(\?|$)/i.test(href)) continue;
+    if (match && !match.test(href)) continue;
+    out.push(abs(href, base));
+  }
+  return [...new Set(out)];
+}
+
+function chrome() {
+  for (const c of ['google-chrome', 'google-chrome-stable', 'chromium-browser', 'chromium']) {
+    try {
+      execFileSync('which', [c], { stdio: 'ignore' });
+      return c;
+    } catch {
+      /* next */
+    }
+  }
+  throw new Error('No Chrome to print the HTML guide to PDF');
+}
+
+async function printToPdf(url) {
+  const file = path.join(os.tmpdir(), `gov-${Date.now()}.pdf`);
+  execFileSync(chrome(), ['--headless=new', '--disable-gpu', '--no-sandbox', '--no-pdf-header-footer', `--print-to-pdf=${file}`, url], { stdio: 'ignore', timeout: 120_000 });
+  const b = await fs.readFile(file);
+  if (b.subarray(0, 5).toString() !== '%PDF-' || b.length < 5000) throw new Error('Printed PDF looks empty');
+  return b;
+}
+
+async function fetchSource(s, previous) {
+  let updatedAt;
+  let api;
+  if (s.api) {
+    api = await get(s.api, 'json');
+    updatedAt = api.public_updated_at || api.updated_at;
+  }
+  if (s.print) {
+    // An HTML guide: only re-print when GOV.UK says it changed (printing isn't byte-for-byte repeatable).
+    if (previous && previous.updatedAt === updatedAt) return { unchanged: true };
+    const bytes = await printToPdf(s.print);
+    return { bytes, sourceUrl: s.print, updatedAt };
+  }
+  // A published PDF: find its link on the page (or in the Content API's attachments).
+  let links = [];
+  if (api) {
+    const att = api.details?.attachments || [];
+    links = att.filter((a) => /pdf/i.test(a.content_type || '') || /\.pdf/i.test(a.url || '')).map((a) => abs(a.url, 'https://www.gov.uk'));
+    if (!links.length) for (const d of api.details?.documents || []) links.push(...pdfLinks(String(d), 'https://www.gov.uk', s.pdf));
+  }
+  if (!links.length) links = pdfLinks(await get(s.page), s.page, s.pdf);
+  if (!links.length) throw new Error(`No PDF link found on ${s.page}`);
+  const bytes = await get(links[0], 'bytes');
+  if (bytes.subarray(0, 5).toString() !== '%PDF-') throw new Error(`Not a PDF: ${links[0]}`);
+  return { bytes, sourceUrl: links[0], updatedAt };
+}
+
+const prevManifest = await fs
+  .readFile(path.join(outDir, 'manifest.json'), 'utf8')
+  .then(JSON.parse)
+  .catch(() => ({ docs: [] }));
+await fs.mkdir(outDir, { recursive: true });
+
+const docs = [];
+const problems = [];
+for (const s of SOURCES) {
+  const previous = prevManifest.docs.find((d) => d.key === s.key);
+  try {
+    const r = await fetchSource(s, previous);
+    if (r.unchanged) {
+      docs.push({ ...previous, title: s.title, note: s.note, forNewTenancy: s.forNewTenancy });
+      console.log(`= ${s.key}: unchanged (${previous.updatedAt})`);
+      continue;
+    }
+    const hash = sha(r.bytes);
+    const file = `${s.key}.pdf`;
+    const same = previous && previous.sha256 === hash;
+    if (!same) await fs.writeFile(path.join(outDir, file), r.bytes);
+    const now = new Date().toISOString();
+    docs.push({
+      key: s.key,
+      type: s.type,
+      rules: s.rules,
+      title: s.title,
+      note: s.note,
+      forNewTenancy: s.forNewTenancy,
+      file,
+      size: r.bytes.length,
+      sha256: hash,
+      // The version is the GOV.UK update date where there is one, else the file's fingerprint.
+      version: r.updatedAt || hash.slice(0, 12),
+      updatedAt: r.updatedAt || (same ? previous.updatedAt : undefined),
+      firstSeenAt: same ? previous.firstSeenAt : now,
+      sourceUrl: r.sourceUrl,
+      sourcePage: s.page,
+      licence: OGL,
+    });
+    console.log(`${same ? '=' : '+'} ${s.key}: ${r.bytes.length} bytes from ${r.sourceUrl}`);
+  } catch (e) {
+    problems.push(`${s.key}: ${e.message}`);
+    console.log(`! ${s.key}: ${e.message}${previous ? ' (keeping the last good copy)' : ''}`);
+    if (previous) docs.push(previous);
+  }
+}
+
+// Only rewrite the manifest when something changed, so a quiet day makes no commit.
+if (JSON.stringify(docs) !== JSON.stringify(prevManifest.docs) || JSON.stringify(problems) !== JSON.stringify(prevManifest.problems || [])) {
+  await fs.writeFile(path.join(outDir, 'manifest.json'), JSON.stringify({ generatedAt: new Date().toISOString(), licence: OGL, problems, docs }, null, 2) + '\n');
+  console.log('manifest updated');
+}
+console.log(`${docs.length} documents in the manifest, ${problems.length} problems`);

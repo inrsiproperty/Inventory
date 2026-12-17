@@ -1,4 +1,5 @@
-# Builds the app and publishes it to GitHub Pages on every push to main.
+# Builds the app and publishes it to GitHub Pages on every push to main, and once a day
+# to pick up new versions of the official tenancy documents (scripts/fetch-gov-docs.mjs).
 # One-off setup: repo Settings > Pages > Source: "GitHub Actions",
 # and Settings > Secrets and variables > Actions > Variables: MSAL_CLIENT_ID.
 name: Deploy to GitHub Pages
@@ -6,10 +7,12 @@ name: Deploy to GitHub Pages
 on:
   push:
     branches: [main]
+  schedule:
+    - cron: '17 5 * * *' # daily, 05:17 UTC
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write # to save new versions of the official documents back to the repository
   pages: write
   id-token: write
 
@@ -25,6 +28,20 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      # Latest GOV.UK / gov.scot documents. A failure keeps the copies already in the repository.
+      - name: Fetch official tenancy documents
+        run: node scripts/fetch-gov-docs.mjs
+        continue-on-error: true
+      - name: Save new versions to the repository
+        run: |
+          if [ -n "$(git status --porcelain public/gov-docs)" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add public/gov-docs
+            git commit -m "Update official tenancy documents"
+            git push || echo "Could not push (the documents are still published with this build)"
+          fi
+        continue-on-error: true
       - run: npm install --no-audit --no-fund
       - run: npm run build
         env:
