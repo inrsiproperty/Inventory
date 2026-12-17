@@ -1,0 +1,44 @@
+{
+  "generatedAt": "2026-12-17T20:39:13.873Z",
+  "licence": "Contains public sector information licensed under the Open Government Licence v3.0.",
+  "problems": [
+    "scot-easy-read-notes: No PDF link found on https://www.gov.scot/publications/private-residential-tenancy-model-agreement-easy-read-notes/",
+    "scot-supporting-notes: No PDF link found on https://www.gov.scot/publications/private-residential-tenancy-statutory-terms-supporting-notes-2/"
+  ],
+  "docs": [
+    {
+      "key": "eng-apt-tenant-guide",
+      "type": "tenant-guide",
+      "rules": "england",
+      "title": "Assured periodic tenancies: a guide for tenants",
+      "note": "The government guide for tenancies in England from 1 May 2026 (it replaced How to Rent). Saved from GOV.UK as a PDF.",
+      "forNewTenancy": true,
+      "file": "eng-apt-tenant-guide.pdf",
+      "size": 247637,
+      "sha256": "e3d62d8e837f0ea95ee798da27cc3853c9c0ff3a5fa7714bafc2128d1dec79fe",
+      "version": "2026-04-07T12:00:01+01:00",
+      "updatedAt": "2026-04-07T12:00:01+01:00",
+      "firstSeenAt": "2026-12-17T20:39:12.180Z",
+      "sourceUrl": "https://www.gov.uk/assured-periodic-tenancies-tenants/print",
+      "sourcePage": "https://www.gov.uk/assured-periodic-tenancies-tenants",
+      "licence": "Contains public sector information licensed under the Open Government Licence v3.0."
+    },
+    {
+      "key": "eng-rra-info-sheet",
+      "type": "rra-info-sheet",
+      "rules": "england",
+      "title": "The Renters' Rights Act Information Sheet 2026",
+      "note": "Only for tenancies that started before 1 May 2026 with a written agreement.",
+      "forNewTenancy": false,
+      "file": "eng-rra-info-sheet.pdf",
+      "size": 288662,
+      "sha256": "2793d1cf53317dfff092f1339a954bef9508d8f9993235242f38dee2ff2f46a2",
+      "version": "2026-06-08T16:05:28+01:00",
+      "updatedAt": "2026-06-08T16:05:28+01:00",
+      "firstSeenAt": "2026-12-17T20:39:13.873Z",
+      "sourceUrl": "https://assets.publishing.service.gov.uk/media/69bc04b8f7b1c24d8e23ce60/The_Renters__Rights_Act_Information_Sheet_2026.pdf",
+      "sourcePage": "https://www.gov.uk/government/publications/the-renters-rights-act-information-sheet-2026",
+      "licence": "Contains public sector information licensed under the Open Government Licence v3.0."
+    }
+  ]
+}
