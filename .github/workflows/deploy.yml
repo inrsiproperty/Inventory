@@ -28,6 +28,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - run: npm install --no-audit --no-fund
       # Latest GOV.UK / gov.scot documents. A failure keeps the copies already in the repository.
       - name: Fetch official tenancy documents
         run: node scripts/fetch-gov-docs.mjs
@@ -42,7 +43,6 @@ jobs:
             git push || echo "Could not push (the documents are still published with this build)"
           fi
         continue-on-error: true
-      - run: npm install --no-audit --no-fund
       - run: npm run build
         env:
           BASE_PATH: /${{ github.event.repository.name }}/

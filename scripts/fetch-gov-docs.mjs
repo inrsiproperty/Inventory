@@ -31,7 +31,8 @@ const SOURCES = [
     note: 'Give with the Scottish Government model private residential tenancy agreement, by the day the tenancy starts.',
     forNewTenancy: 'model',
     page: 'https://www.gov.scot/publications/private-residential-tenancy-model-agreement-easy-read-notes/',
-    pdf: /easy-read-notes[^"']*\.pdf/i,
+    pdf: /easy[^"']*read[^"']*\.pdf/i,
+    browser: true,
   },
   {
     key: 'scot-supporting-notes',
@@ -41,7 +42,8 @@ const SOURCES = [
     note: "Give with a private residential tenancy agreement that isn't the model agreement, by the day the tenancy starts.",
     forNewTenancy: 'own',
     page: 'https://www.gov.scot/publications/private-residential-tenancy-statutory-terms-supporting-notes-2/',
-    pdf: /supporting-notes[^"']*\.pdf/i,
+    pdf: /(supporting|statutory)[^"']*\.pdf/i,
+    browser: true,
   },
   {
     key: 'eng-apt-tenant-guide',
@@ -118,7 +120,63 @@ async function printToPdf(url) {
   return b;
 }
 
+/**
+ * gov.scot sends nothing to plain scripts, so use a real (headless) Chrome: read the page, then either
+ * download its PDF from inside the page, or, for publications that are only web pages, print every
+ * page of it and join them into one PDF.
+ */
+async function viaBrowser(s, previous) {
+  const { default: puppeteer } = await import('puppeteer-core');
+  const { PDFDocument } = await import('pdf-lib');
+  const which = (c) => execFileSync('which', [c]).toString().trim();
+  const browser = await puppeteer.launch({ executablePath: which(chrome()), headless: true, args: ['--no-sandbox'] });
+  try {
+    const page = await browser.newPage();
+    await page.goto(s.page, { waitUntil: 'networkidle2', timeout: 90_000 });
+    const finalUrl = page.url();
+    const links = await page.$$eval('a[href]', (as) => as.map((a) => ({ href: a.href, text: (a.textContent || '').trim() })));
+    const pdfs = links.filter((l) => /\.pdf(\?|$)/i.test(l.href) && /binaries/i.test(l.href));
+    const pick = pdfs.find((l) => s.pdf.test(l.href)) || pdfs[0];
+    if (pick) {
+      const b64 = await page.evaluate(async (u) => {
+        const r = await fetch(u, { credentials: 'include' });
+        const a = new Uint8Array(await r.arrayBuffer());
+        let bin = '';
+        for (let i = 0; i < a.length; i += 0x8000) bin += String.fromCharCode(...a.subarray(i, i + 0x8000));
+        return btoa(bin);
+      }, pick.href);
+      const bytes = Buffer.from(b64, 'base64');
+      if (bytes.subarray(0, 5).toString() !== '%PDF-') throw new Error(`Not a PDF: ${pick.href}`);
+      return { bytes, sourceUrl: pick.href };
+    }
+    // A web-only publication: its sections are /pages/N/.
+    const base = finalUrl.replace(/pages\/\d+\/?$/, '').replace(/\/?$/, '/');
+    const pages = [...new Set(links.map((l) => l.href.split('#')[0]).filter((h) => h.startsWith(base + 'pages/')))].sort(
+      (a, b) => Number(/pages\/(\d+)/.exec(a)?.[1]) - Number(/pages\/(\d+)/.exec(b)?.[1]),
+    );
+    console.log(`  ${finalUrl}: no PDF; ${pages.length} web pages; ${links.length} links`);
+    const urls = pages.length ? pages : [finalUrl];
+    const texts = [];
+    for (const u of urls) {
+      await page.goto(u, { waitUntil: 'networkidle2', timeout: 90_000 });
+      texts.push(await page.$eval('main', (m) => m.innerText).catch(() => page.evaluate(() => document.body.innerText)));
+    }
+    const textHash = sha(texts.join('\n'));
+    if (previous && previous.textHash === textHash) return { unchanged: true };
+    const merged = await PDFDocument.create();
+    for (const u of urls) {
+      await page.goto(u, { waitUntil: 'networkidle2', timeout: 90_000 });
+      const one = await PDFDocument.load(await page.pdf({ format: 'A4', printBackground: true, margin: { top: '15mm', bottom: '15mm', left: '12mm', right: '12mm' } }));
+      for (const pg of await merged.copyPages(one, one.getPageIndices())) merged.addPage(pg);
+    }
+    return { bytes: Buffer.from(await merged.save()), sourceUrl: finalUrl, textHash };
+  } finally {
+    await browser.close();
+  }
+}
+
 async function fetchSource(s, previous) {
+  if (s.browser) return viaBrowser(s, previous);
   let updatedAt;
   let api;
   if (s.api) {
@@ -189,7 +247,8 @@ for (const s of SOURCES) {
       size: r.bytes.length,
       sha256: hash,
       // The version is the GOV.UK update date where there is one, else the file's fingerprint.
-      version: r.updatedAt || hash.slice(0, 12),
+      version: r.updatedAt || r.textHash?.slice(0, 12) || hash.slice(0, 12),
+      textHash: r.textHash,
       updatedAt: r.updatedAt || (same ? previous.updatedAt : undefined),
       firstSeenAt: same ? previous.firstSeenAt : now,
       sourceUrl: r.sourceUrl,
