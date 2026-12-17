@@ -1,9 +1,7 @@
 {
-  "generatedAt": "2026-12-17T20:48:01.489Z",
+  "generatedAt": "2026-12-17T20:51:17.553Z",
   "licence": "Contains public sector information licensed under the Open Government Licence v3.0.",
-  "problems": [
-    "scot-supporting-notes: Execution context was destroyed, most likely because of a navigation."
-  ],
+  "problems": [],
   "docs": [
     {
       "key": "scot-easy-read-notes",
@@ -20,6 +18,23 @@
       "firstSeenAt": "2026-12-17T20:47:57.742Z",
       "sourceUrl": "https://www.gov.scot/publications/private-residential-tenancy-model-agreement-easy-read-notes/",
       "sourcePage": "https://www.gov.scot/publications/private-residential-tenancy-model-agreement-easy-read-notes/",
+      "licence": "Contains public sector information licensed under the Open Government Licence v3.0."
+    },
+    {
+      "key": "scot-supporting-notes",
+      "type": "easy-read-notes",
+      "rules": "scotland",
+      "title": "Private residential tenancy statutory terms: Supporting Notes",
+      "note": "Give with a private residential tenancy agreement that isn't the model agreement, by the day the tenancy starts.",
+      "forNewTenancy": "own",
+      "file": "scot-supporting-notes.pdf",
+      "size": 616371,
+      "sha256": "eba5aa20068a97e4012a4190e1366572387cfc732a30d54c4d09e9b39daa710a",
+      "version": "643b1c6d56b1",
+      "textHash": "643b1c6d56b1af5ce4c6b1b93f0f7fd301f81137f220a0c196a824b6f61d53aa",
+      "firstSeenAt": "2026-12-17T20:51:16.588Z",
+      "sourceUrl": "https://www.gov.scot/publications/private-residential-tenancy-statutory-terms-notes/",
+      "sourcePage": "https://www.gov.scot/publications/private-residential-tenancy-statutory-terms-supporting-notes-2/",
       "licence": "Contains public sector information licensed under the Open Government Licence v3.0."
     },
     {
