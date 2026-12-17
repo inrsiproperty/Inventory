@@ -1,4 +1,4 @@
-# Inventory App: phases 1 and 2 (landlord check-in, tenant review and signing)
+# Inventory App: phases 1 and 2, plus documents (landlord check-in, tenant review and signing)
 
 > **Live app:** https://inrsiproperty.github.io/Inventory/ · repository `inrsiproperty/Inventory` · Entra app "Inventory App" in Default Directory, client ID `d2439f50-4c9e-4165-be02-46d81a73875a` (built into `src/lib/config.ts`). Setup below is already done; it's kept for reference.
 
@@ -81,7 +81,7 @@ Then tap **Sign in with Microsoft** and approve OneDrive access once. Your OneDr
 3. **Start check-in**: untick any rooms the property doesn't have. Meters, keys, safety checks and documents are always added.
 4. **Walk-through**: the camera opens, and for each item you snap one or more photos, tap a condition, then **Next item**.
 5. Use the item screens for cleanliness, notes, descriptions, meter readings, key counts, safety tests and documents.
-6. **Report issue** is the red button on every screen: optional photo, then the issue type, then **Save**.
+6. **Report issue**: the button on the home screen, or "Report issue with this item" / "Report issue in …" on item and room screens (those file it against that item or room). Optional photo, then the issue type, then **Save**.
 7. **PDF**: generate the report, which saves to the inventory's `exports` folder in OneDrive. You can open or share it from the phone.
 
 Everything works with no signal. The cloud icon at the top of each screen shows what's waiting to upload. On iPhone, keep the app open until it shows **All saved to OneDrive**, because iPhone web apps can't upload in the background.
@@ -96,10 +96,10 @@ Everything works with no signal. The cloud icon at the top of each screen shows 
 3. Tap **Review and sign**, tick the box, type your name and sign with your finger. Once everyone has signed the same version, your phone locks the inventory: it becomes read-only, gets a content fingerprint and a lock date, and the signed PDF is saved to `exports/` in OneDrive.
 4. The signed PDF is then **emailed to each tenant** from your own Microsoft email address, with a copy to you. The first time, the app asks you to **Allow emailing**, which is a one-off Microsoft permission to send mail; tenants are never asked for it. If the PDF is too big to attach (over about 2.8 MB), the email carries a copy with smaller photos and says the full-quality PDF is in the shared folder. You can also email any PDF from **Export and share**, and turn the automatic email off in Settings.
 5. If the tenant hasn't signed when the 7 days are up, you can lock it as "issued, not signed by tenant". This is recorded on the PDF.
-6. At the end of the tenancy, tap **Remove tenant** on the property page. OneDrive stops their access straight away. They keep anything already on their phone.
+6. At the end of the tenancy, tap **Remove access** next to the tenant on the property page (keeps their name on the tenancy), or the bin icon to **delete the tenant** from the tenancy altogether. Either way OneDrive stops their access straight away. They keep anything already on their phone, and anything they signed stays in the record.
 
 **Tenant**
-1. Open the link, read the privacy notice, and sign in with the invited email. A free Microsoft account is fine.
+1. Open the link, read the privacy notice, and sign in with the invited email. Gmail or any other address works: tap **Use Gmail or another email** and Microsoft signs you in, or sets up a free Microsoft account for that same address (it emails a code to check it's yours).
 2. Tap **Review items**. On each item, tap **Agree**, which moves you on to the next one, or **Something's not right**, which asks for a short reason and ideally a photo. You can also add photos, notes and issues.
 3. **Issues and disputes** lists your disputes in two groups, waiting for the landlord and resolved. Each resolved one says what happened, for example "Landlord changed the rating from Good to Poor" or the landlord's reply.
 4. Tap **Review complete: sign**. If anything changes after you sign, you'll be asked to sign again, because a signature only counts for the exact content it signed.
@@ -115,13 +115,36 @@ Everything works with no signal. The cloud icon at the top of each screen shows 
 - It re-uploads any entry file that gets deleted.
 - Photos the landlord's phone has already handed over to OneDrive can only be recovered from the landlord's OneDrive recycle bin.
 
+## December additions
+
+**Sign in with Gmail or any email.** The app keeps everything in OneDrive, so Microsoft handles sign-in, but nobody needs an Outlook address. **Use Gmail or another email** sends people to Microsoft with their address filled in; Microsoft signs them in, or offers to create a free Microsoft account for that same address. A "Sign in with Google" button isn't possible, because Google accounts can't open OneDrive. (A Google Drive version of the app would be a separate piece of work.)
+
+**Deleting.** Each is behind a confirmation; things with signed inventories need "DELETE" typed.
+- *Tenant*: bin icon next to their name on the property page, or **Delete tenant** on the tenancy form. Takes them off the tenancy and ends their OneDrive access.
+- *Tenancy*: **Delete tenancy** at the bottom of the tenancy form. Deletes it with its inventories, photos and signatures.
+- *Property*: **Delete property** at the bottom of Edit property. Deletes everything for it, including private documents, and ends all tenant access.
+- In OneDrive, deleted folders go to your **recycle bin**, so a mistake can be undone there. A tenant can also remove a property from their own phone.
+
+**Choosing where the OneDrive folder goes.** Settings → **OneDrive folder** → **Change location**. Browse your OneDrive (you can make a new folder), then **Put it in …**. The app moves its "Property Inventories" folder with everything inside. Folder ids don't change, so sync, tenant access and join links keep working. The choice is saved in the app's own OneDrive folder (`Apps/Inventory App/location.json`), so your other phones follow it.
+
+**Documents.** Each property has a **Documents** page:
+- Add PDFs, photos or Office files: gas safety, EICR, EPC, How to Rent, deposit certificate, tenancy agreement, licences, manuals, Right to Rent checks and more. Add issue and expiry dates; common ones suggest the expiry (gas safety 12 months, EICR 5 years, EPC 10 years).
+- A checklist for England or Scotland (picked from the postcode, changeable). It's a starting list, not legal advice.
+- Expired or soon-to-expire documents are flagged on the Documents page, the property page and the home screen.
+- **Share with tenants** (on by default for certificates and guides, off for Right to Rent, insurance and IDs). Shared documents go in the property folder's `documents/` folder, which tenants can already see. Private ones go in `_private/`, which is never shared. Ticking or unticking moves the file.
+- Tenants see shared documents in the app, open them, and tap **I've received this**. The landlord sees who confirmed and when.
+- **Email tenants** sends chosen documents from your own email, attached (files too big to attach are listed instead).
+
 ## How it stores data
 
 ```
-OneDrive/Property Inventories/
+OneDrive/Property Inventories/                         (or wherever you moved it)
   _app/settings.json                                   templates, photo settings
+  _private/{address-slug}_{propertyId}/documents/      landlord-only documents (never shared)
   {address-slug}_{propertyId}/                         one folder per property
     property.json
+    documents/doc_{id}.json + {id}_{file name}         documents shared with tenants
+    documents/receipts/receipt_{docId}_{userId}.json   tenants' "I've received this"
     tenancies/{tenancyId}/tenancy.json
     tenancies/{tenancyId}/inventories/{type}_{date}_{inventoryId}/
       inventory.json                                   rooms and items (landlord only, written with If-Match)
@@ -140,10 +163,10 @@ OneDrive/Property Inventories/
 ## Code layout
 
 ```
-src/lib/       config, types (data model), db (Dexie), auth (MSAL), graph (OneDrive), sync,
-               actions (all changes), state (replay), photos (resize + stamp), exif, pdf, paths, templates
+src/lib/       config, types (data model), db (Dexie), auth (MSAL), graph (OneDrive), sync, root (folder location),
+               documents, email, actions (all changes), state (replay), photos (resize + stamp), exif, pdf, paths, templates
 src/screens/   Welcome, Properties (+ property, tenancy, start check-in), Inventory (overview, room,
-               item, issues, export), Settings (sync queue, photo options, template editor)
+               item, issues, export), Documents, Sign, Join, Settings (sync, OneDrive folder, photos, templates)
 src/components ui kit, Camera (in-app camera, burst and walk-through), Overlays (Report issue,
                photo viewer), SyncBadge
 test/          end-to-end test harness (see below)
@@ -160,6 +183,8 @@ npm run typecheck
 ```
 
 ## Tests
+
+`test/e2e3.mjs` tests the December additions: the Report issue button, Gmail sign-in, moving the OneDrive folder (with a second phone following it), documents (private and shared, expiry, tenant receipt, share/unshare, email) and deleting tenants, tenancies and properties.
 
 `test/e2e2.mjs` tests phase 2 with three phones (landlord, tenant and an uninvited stranger) on a simulated OneDrive that enforces sharing permissions. It covers invite, join, simultaneous edits, disputes, forged and deleted files, signing, locking and removing access.
 
@@ -181,4 +206,6 @@ node test/build.mjs && node test/e2e.mjs && python3 test/check_outputs.py
 - **Finding a shared folder needs the link.** Microsoft has retired its "shared with me" lookup, so a tenant opens the property through the app link, which carries the folder's location. If they lose it, the landlord can tap "Show the tenant's link again".
 - **Tenants' changes arrive by folder listing.** On a folder shared from someone else's OneDrive, the app uses Graph delta where Microsoft allows it. Otherwise it lists the folder, which takes a few more requests per sync.
 - **The signed PDF is made on the landlord's phone.** If the tenant signs last, the inventory shows as signed on both phones straight away, but it's locked and the PDF saved the next time the landlord opens the app.
+- **Documents and older tenants.** Shared documents are visible to everyone who currently has access to the property folder. When a tenant moves out, remove or delete them so they stop seeing new documents.
+- **Opening documents on iPhone.** Documents open in a new tab; if your iPhone home-screen app shows a blank page, use **Save / share** instead.
 - Check-out, comparison, mid-term inspections, fixed-issue status and the agent/clerk role are phase 3.

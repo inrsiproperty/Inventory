@@ -39,7 +39,9 @@ export class PublicClientApplication {
   getAllAccounts() {
     return sessionStorage.getItem(KEY) ? [account()] : [];
   }
-  async loginRedirect(_r?: unknown) {
+  async loginRedirect(r?: unknown) {
+    // Record what the app asked Microsoft for (e.g. a Gmail login hint), so tests can check it.
+    localStorage.setItem('fake-last-login', JSON.stringify(r || {}));
     // Like the real redirect, the page's hash route is lost on the way back.
     history.replaceState(null, '', location.pathname + '#code=fake');
     location.reload();

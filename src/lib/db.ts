@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react';
 import type {
   AppSettings,
   BlobRecord,
+  DocReceipt,
   EmailRecord,
   Entry,
   ExportRecord,
@@ -13,6 +14,7 @@ import type {
   Participant,
   Photo,
   Property,
+  PropertyDocument,
   RemoteFile,
   Room,
   Tenancy,
@@ -37,6 +39,8 @@ export class InventoryDB extends Dexie {
   remoteFiles!: Table<RemoteFile, string>;
   files!: Table<FileRecord, string>;
   emails!: Table<EmailRecord, string>;
+  documents!: Table<PropertyDocument, string>;
+  receipts!: Table<DocReceipt, string>;
 
   constructor() {
     super('inventory-app');
@@ -62,6 +66,12 @@ export class InventoryDB extends Dexie {
     // Emailing the signed PDF to tenants.
     this.version(3).stores({
       emails: 'id, status, inventoryId',
+    });
+    // Documents repository (certificates, agreements, guides) and tenants' receipts.
+    this.version(4).stores({
+      emails: 'id, status, inventoryId, propertyId',
+      documents: 'id, propertyId, dirty',
+      receipts: 'id, docId, propertyId, dirty',
     });
   }
 }
@@ -131,6 +141,9 @@ export function forRemote<T extends object>(rec: T, extra: string[] = []): Parti
     'accessRevoked',
     'landlordDriveUserId',
     'authorVerified',
+    'location',
+    'hasBlob',
+    'deleted',
     ...extra,
   ]);
   const out: Record<string, unknown> = {};

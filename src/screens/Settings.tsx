@@ -1,9 +1,11 @@
 import { useEffect, useState } from 'react';
 import { SyncBadge } from '../components/SyncBadge';
+import { FolderPickerSheet } from '../components/FolderPicker';
+import type { RootLocation } from '../lib/root';
 import { Button, Card, Chip, Field, Header, Screen, SectionTitle, inputCls } from '../components/ui';
 import { signIn, signOut } from '../lib/auth';
 import { clientIdIsBakedIn, getClientId, redirectUri } from '../lib/config';
-import { currentUser, db, readSettings, useLive } from '../lib/db';
+import { currentUser, db, getKV, readSettings, useLive } from '../lib/db';
 import { localChange } from '../lib/events';
 import { resyncFromOneDrive, syncNow, useSyncStatus } from '../lib/sync';
 import { DEFAULT_TEMPLATES } from '../lib/templates';
@@ -24,6 +26,13 @@ export function SettingsScreen() {
     return { photos: photos.length, entries, errors: [...new Set(errors)].slice(0, 5) };
   }, []);
   const [storage, setStorage] = useState<string>();
+  const rootLoc = useLive(() => getKV<RootLocation>('rootLocation'), []);
+  const isLandlord = useLive(async () => {
+    const props = await db.properties.toArray();
+    return !props.length || props.some((p) => (p.role || 'landlord') === 'landlord');
+  }, []);
+  const [picking, setPicking] = useState(false);
+  const [moved, setMoved] = useState<string>();
   useEffect(() => {
     navigator.storage?.estimate?.().then((e) => setStorage(`${((e.usage || 0) / 1024 / 1024).toFixed(0)} MB used on this phone`));
   }, [queue?.photos]);
@@ -35,12 +44,22 @@ export function SettingsScreen() {
   return (
     <>
       <Header title="Settings" back="/" />
+      {picking && (
+        <FolderPickerSheet
+          current={rootLoc}
+          onClose={() => setPicking(false)}
+          onMoved={(loc) => {
+            setPicking(false);
+            setMoved(`Moved to ${loc.path}`);
+          }}
+        />
+      )}
       <Screen>
         <SectionTitle>Account</SectionTitle>
         <Card>
           <p className="font-semibold">{user?.name}</p>
           <p className="text-slate-600 dark:text-slate-400 break-all">{user?.email}</p>
-          <p className="text-sm mt-1">Role: landlord</p>
+          <p className="text-sm mt-1">Role: {isLandlord ? 'landlord' : 'tenant'}</p>
           <div className="flex gap-2 mt-3">
             {status.state === 'needs-sign-in' && (
               <Button kind="primary" onClick={() => signIn()}>
@@ -77,6 +96,27 @@ export function SettingsScreen() {
             <Button onClick={() => resyncFromOneDrive()}>Re-read everything from OneDrive</Button>
           </div>
         </Card>
+
+        {isLandlord && (
+          <>
+            <SectionTitle>OneDrive folder</SectionTitle>
+            <Card>
+              <p className="text-sm text-slate-600 dark:text-slate-400">Everything is kept in this folder in your OneDrive:</p>
+              <p className="font-semibold break-words" data-testid="root-path">
+                {rootLoc?.path || 'Property Inventories'} {!rootLoc && <span className="font-normal text-slate-500">(top of your OneDrive)</span>}
+              </p>
+              {moved && (
+                <p className="text-sm text-green-800 dark:text-green-300 mt-1" data-testid="root-moved">
+                  {moved}
+                </p>
+              )}
+              <Button className="mt-3" onClick={() => setPicking(true)} disabled={status.state === 'offline'} data-testid="change-root">
+                Change location
+              </Button>
+              <p className="text-xs text-slate-500 mt-2">Other phones signed in to your account follow the move automatically.</p>
+            </Card>
+          </>
+        )}
 
         <SectionTitle>Photos</SectionTitle>
         <Card>

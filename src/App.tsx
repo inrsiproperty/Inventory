@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from 'react';
-import { ReportIssueFab, UIProvider } from './components/Overlays';
+import { UIProvider } from './components/Overlays';
 import { migrateLandlordInfo } from './lib/actions';
 import { initAuth, takeReturnRoute } from './lib/auth';
 import { currentUser, db, getKV, getSettings, setKV, useLive } from './lib/db';
@@ -10,6 +10,7 @@ import { InventoryScreen, IssuesScreen, ItemScreen, ExportScreen, RoomScreen } f
 import { JoinScreen, pendingJoin, savePendingJoin } from './screens/Join';
 import { SignScreen } from './screens/Sign';
 import { PropertiesScreen, PropertyFormScreen, PropertyScreen, TenancyFormScreen } from './screens/Properties';
+import { DocumentsScreen } from './screens/Documents';
 import { SettingsScreen } from './screens/Settings';
 import { Welcome } from './screens/Welcome';
 
@@ -56,23 +57,19 @@ function useSession() {
 function Routes() {
   const r = useRoute();
   const [a, b, c, d] = r;
-  // Context for the Report issue button: wherever you are.
-  let issueCtx: { inventoryId?: string; roomId?: string; itemId?: string } = {};
   let screen: ReactNode;
   const join = pendingJoin();
   if (a === 'join' || join) screen = <JoinScreen />;
   else if (a === 'property' && b === 'new') screen = <PropertyFormScreen />;
   else if (a === 'property' && b && c === 'edit') screen = <PropertyFormScreen id={b} />;
   else if (a === 'property' && b && c === 'tenancy' && d === 'new') screen = <TenancyFormScreen propertyId={b} />;
+  else if (a === 'property' && b && c === 'documents') screen = <DocumentsScreen propertyId={b} />;
   else if (a === 'property' && b) screen = <PropertyScreen id={b} />;
   else if (a === 'tenancy' && b && c === 'edit') screen = <TenancyFormScreen id={b} />;
   else if (a === 'inventory' && b) {
-    issueCtx = { inventoryId: b };
     if (c === 'room' && d) {
-      issueCtx.roomId = d;
       screen = <RoomScreen id={b} roomId={d} />;
     } else if (c === 'item' && d) {
-      issueCtx.itemId = d;
       screen = <ItemScreen key={d} id={b} itemId={d} />;
     } else if (c === 'issues') screen = <IssuesScreen id={b} />;
     else if (c === 'sign') screen = <SignScreen id={b} />;
@@ -80,12 +77,7 @@ function Routes() {
     else screen = <InventoryScreen id={b} />;
   } else if (a === 'settings') screen = <SettingsScreen />;
   else screen = <PropertiesScreen />;
-  return (
-    <>
-      {screen}
-      <ReportIssueFab ctx={issueCtx} />
-    </>
-  );
+  return <>{screen}</>;
 }
 
 export default function App() {

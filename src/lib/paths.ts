@@ -1,10 +1,12 @@
 // OneDrive folder structure, exactly as in the spec:
 //
-// OneDrive/
+// OneDrive/ (or wherever the landlord has put it: Settings → OneDrive folder)
 //   Property Inventories/
 //     _app/settings.json
+//     _private/{address-slug}_{propertyId}/documents/   landlord-only documents (never shared)
 //     {address-slug}_{propertyId}/
 //       property.json
+//       documents/{documentId}.json + {documentId}_{file name}   documents shared with tenants
 //       tenancies/{tenancyId}/
 //         tenancy.json
 //         inventories/{type}_{date}_{inventoryId}/
@@ -16,19 +18,25 @@
 //
 // Paths below are relative to the property folder unless noted.
 
-import { ROOT_FOLDER } from './config';
 import type { Entry, Inventory, Property, Tenancy } from './types';
 import { fileStamp, isoDate, safeSegment, slugify } from './util';
 
-export const SETTINGS_PATH = `${ROOT_FOLDER}/_app/settings.json`; // relative to drive root
+export const SETTINGS_PATH = '_app/settings.json'; // relative to the app's root folder
 
 export function propertyFolderName(address: string, id: string) {
   return `${slugify(address)}_${id}`;
 }
 
 export function propertyRootPath(p: Property) {
-  return `${ROOT_FOLDER}/${p.folderName}`; // relative to drive root
+  return p.folderName; // relative to the app's root folder
 }
+
+/** Landlord-only documents for a property, relative to the app's root folder. */
+export function privateDocsDir(p: Pick<Property, 'folderName'>) {
+  return `_private/${p.folderName}/documents`;
+}
+
+export const SHARED_DOCS_DIR = 'documents'; // relative to the property folder
 
 export function tenancyDir(t: Pick<Tenancy, 'id'>) {
   return `tenancies/${t.id}`;

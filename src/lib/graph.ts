@@ -282,6 +282,7 @@ export interface MailMessage {
   to: { name: string; email: string }[];
   cc: { name: string; email: string }[];
   attachment?: { name: string; contentType: string; blob: Blob };
+  attachments?: { name: string; contentType: string; blob: Blob }[];
 }
 
 async function base64(blob: Blob): Promise<string> {
@@ -299,14 +300,85 @@ export async function sendMail(token: string, m: MailMessage): Promise<void> {
     toRecipients: m.to.map((r) => ({ emailAddress: { address: r.email, name: r.name } })),
     ccRecipients: m.cc.map((r) => ({ emailAddress: { address: r.email, name: r.name } })),
   };
-  if (m.attachment)
-    message.attachments = [
-      {
+  const files = [...(m.attachment ? [m.attachment] : []), ...(m.attachments || [])];
+  if (files.length)
+    message.attachments = await Promise.all(
+      files.map(async (a) => ({
         '@odata.type': '#microsoft.graph.fileAttachment',
-        name: m.attachment.name,
-        contentType: m.attachment.contentType,
-        contentBytes: await base64(m.attachment.blob),
-      },
-    ];
+        name: a.name,
+        contentType: a.contentType,
+        contentBytes: await base64(a.blob),
+      })),
+    );
   await call('/me/sendMail', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ message, saveToSentItems: true }) }, token);
+}
+
+/** Deletes a file or folder (OneDrive moves it to the owner's recycle bin). A missing item counts as deleted. */
+export async function deleteItem(driveId: string, itemId: string): Promise<void> {
+  try {
+    await call(`/drives/${driveId}/items/${itemId}`, { method: 'DELETE' });
+  } catch (e) {
+    if (e instanceof GraphError && e.status === 404) return;
+    throw e;
+  }
+}
+
+export async function deleteByPath(target: DriveTarget, relPath: string): Promise<void> {
+  const it = await getItem(target, relPath);
+  if (!it) return;
+  const driveId = it.parentReference?.driveId || (target.kind === 'folder' ? target.driveId : '');
+  await deleteItem(driveId, it.id);
+}
+
+// ---------- folders (choosing where the app keeps its OneDrive folder) ----------
+
+export async function myDriveRoot(): Promise<DriveItem> {
+  return call('/me/drive/root').then((r) => r.json());
+}
+
+/** Sub-folders of a folder in the signed-in user's own OneDrive. */
+export async function listFolders(driveId: string, itemId: string): Promise<DriveItem[]> {
+  return (await listChildrenById(driveId, itemId)).filter((x) => x.folder).sort((a, b) => a.name.localeCompare(b.name));
+}
+
+export async function createFolder(driveId: string, parentId: string, name: string): Promise<DriveItem> {
+  const r = await call(`/drives/${driveId}/items/${parentId}/children`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name, folder: {}, '@microsoft.graph.conflictBehavior': 'fail' }),
+  });
+  return r.json();
+}
+
+/** Move (and optionally rename) a file or folder. Item ids, sharing and contents stay the same. */
+export async function moveItem(driveId: string, itemId: string, newParentId: string, name?: string): Promise<DriveItem> {
+  const body: Record<string, unknown> = { parentReference: { id: newParentId } };
+  if (name) body.name = name;
+  const r = await call(`/drives/${driveId}/items/${itemId}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  return r.json();
+}
+
+/** Small JSON files in the app's own OneDrive folder (Apps/…): used to remember where the main folder is. */
+export async function readAppFile<T>(name: string): Promise<T | null> {
+  try {
+    const meta: DriveItem = await call(`/me/drive/special/approot:/${encodePath(name)}:`).then((r) => r.json());
+    const url = meta['@microsoft.graph.downloadUrl'];
+    if (!url) return null;
+    return JSON.parse(await call(url, {}, false).then((r) => r.text())) as T;
+  } catch (e) {
+    if (e instanceof GraphError && e.status === 404) return null;
+    throw e;
+  }
+}
+
+export async function writeAppFile(name: string, value: unknown): Promise<void> {
+  await call(`/me/drive/special/approot:/${encodePath(name)}:/content`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(value, null, 2),
+  });
 }

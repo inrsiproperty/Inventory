@@ -55,19 +55,13 @@ export function UIProvider({ children }: { children: ReactNode }) {
   );
 }
 
-/** Floating "Report issue" button, on every screen. */
-export function ReportIssueFab({ ctx }: { ctx: IssueContext }) {
+/** A plain "Report issue" button (no floating warning icon). Files the issue against the given room/item. */
+export function ReportIssueButton({ ctx, className, label = 'Report issue', kind = 'secondary' }: { ctx: IssueContext; className?: string; label?: string; kind?: 'primary' | 'secondary' | 'ghost' }) {
   const { openIssue } = useUI();
   return (
-    <button
-      onClick={() => openIssue(ctx)}
-      data-testid="report-issue"
-      aria-label="Report issue"
-      className="fixed z-30 left-3 bottom-[calc(6.25rem+env(safe-area-inset-bottom))] flex flex-col items-center justify-center rounded-full bg-red-700 text-white h-16 w-16 shadow-lg shadow-black/30 font-semibold active:bg-red-800 ring-2 ring-white dark:ring-slate-950"
-    >
-      <Icon name="alert" className="w-6 h-6" />
-      <span className="text-[11px] leading-none mt-0.5">Issue</span>
-    </button>
+    <Button kind={kind} className={className} onClick={() => openIssue(ctx)} data-testid="report-issue">
+      {label}
+    </Button>
   );
 }
 

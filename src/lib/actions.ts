@@ -3,6 +3,7 @@ import { db, currentUser, getSettings } from './db';
 import { localChange } from './events';
 import * as G from './graph';
 import { inventoryFolderName, photoFileName, propertyFolderName } from './paths';
+import { rootPath, rootTarget } from './root';
 import { loadInventoryData, type InventoryData } from './state';
 import { buildRoomsAndItems, type RoomChoice } from './templates';
 import type {
@@ -68,7 +69,7 @@ export async function createProperty(input: PropertyInput): Promise<string> {
   return id;
 }
 
-export async function updateProperty(id: string, changes: Partial<PropertyInput> & { coverPhotoId?: string }) {
+export async function updateProperty(id: string, changes: Partial<PropertyInput> & { coverPhotoId?: string; docRules?: Property['docRules'] }) {
   await assertLandlord(id);
   await db.properties.update(id, { ...changes, dirty: 1 });
   localChange();
@@ -95,6 +96,17 @@ export async function createTenancy(propertyId: string, input: TenancyInput): Pr
 export async function updateTenancy(id: string, input: Partial<TenancyInput>) {
   const t = await db.tenancies.get(id);
   if (t) await assertLandlord(t.propertyId);
+  if (t && input.tenants) {
+    // Keep invite details for tenants that stay; anyone taken off who had access loses it.
+    const keep = new Map(t.tenants.map((x) => [x.email.trim().toLowerCase(), x]));
+    input = { ...input, tenants: input.tenants.map((x) => ({ ...keep.get(x.email.trim().toLowerCase()), ...x })) };
+    const gone = t.tenants.filter((x) => x.invitedAt && !x.removedAt && !input.tenants!.some((y) => y.email.trim().toLowerCase() === x.email.trim().toLowerCase()));
+    const p = await db.properties.get(t.propertyId);
+    if (gone.length && p) {
+      needOnline('take a tenant who has access off the tenancy');
+      await revokeTenants(p, gone.map((x) => x.email));
+    }
+  }
   await db.tenancies.update(id, { ...input, dirty: 1 });
   localChange();
 }
@@ -598,4 +610,107 @@ export async function migrateLandlordInfo() {
       await db.properties.update(p.id, { role: 'landlord', landlordId: user.id, landlordName: user.name, landlordEmail: user.email, dirty: 1 });
     }
   }
+}
+
+// ---------- Deleting (for mistakes, and tenants who have moved out) ----------
+// Entries inside an inventory are never edited or deleted. Whole properties, tenancies and
+// tenants can be. In OneDrive the folders go to the landlord's recycle bin, so a mistake can be undone there.
+
+function needOnline(what: string) {
+  if (!navigator.onLine) throw new Error(`You need a connection to ${what}, because it also changes OneDrive.`);
+}
+
+async function purgeInventory(invId: string) {
+  const photos = await db.photos.where('inventoryId').equals(invId).toArray();
+  const files = await db.files.where('inventoryId').equals(invId).toArray();
+  const exps = await db.exports.where('inventoryId').equals(invId).toArray();
+  const emails = await db.emails.where('inventoryId').equals(invId).toArray();
+  await db.transaction('rw', [db.inventories, db.rooms, db.items, db.entries, db.photos, db.files, db.exports, db.emails, db.blobs], async () => {
+    for (const p of photos) {
+      await db.blobs.delete(`${p.id}:full`);
+      await db.blobs.delete(`${p.id}:thumb`);
+      await db.photos.delete(p.id);
+    }
+    for (const f of files) {
+      await db.blobs.delete(`${f.id}:file`);
+      await db.files.delete(f.id);
+    }
+    for (const x of exps) {
+      await db.blobs.delete(`${x.id}:pdf`);
+      await db.exports.delete(x.id);
+    }
+    for (const e of emails) await db.emails.delete(e.id);
+    for (const e of await db.entries.where('inventoryId').equals(invId).toArray()) await db.entries.delete(e.id);
+    for (const r of await db.rooms.where('inventoryId').equals(invId).toArray()) await db.rooms.delete(r.id);
+    for (const i of await db.items.where('inventoryId').equals(invId).toArray()) await db.items.delete(i.id);
+    await db.inventories.delete(invId);
+  });
+}
+
+async function purgeTenancy(tenancyId: string) {
+  for (const inv of await db.inventories.where('tenancyId').equals(tenancyId).toArray()) await purgeInventory(inv.id);
+  await db.tenancies.delete(tenancyId);
+}
+
+/** Revoke OneDrive access for these tenants (no-op for anyone never invited). */
+async function revokeTenants(p: Property, emails: string[]) {
+  if (!p.driveId || !p.folderId || !emails.length) return;
+  const lower = emails.map((e) => e.trim().toLowerCase());
+  const perms = await G.listPermissions(p.driveId, p.folderId);
+  for (const pm of perms) if (G.permissionEmails(pm).some((e) => lower.includes(e))) await G.deletePermission(p.driveId, p.folderId, pm.id);
+}
+
+/** Delete a tenant from a tenancy: removes their OneDrive access and their name from the tenancy. */
+export async function deleteTenant(tenancyId: string, email: string) {
+  const t = await db.tenancies.get(tenancyId);
+  if (!t) throw new Error('Tenancy not found');
+  const p = await db.properties.get(t.propertyId);
+  if (!p) throw new Error('Property not found');
+  await assertLandlord(p.id);
+  const lower = email.trim().toLowerCase();
+  const tenant = t.tenants.find((x) => x.email.trim().toLowerCase() === lower);
+  if (tenant?.invitedAt && !tenant.removedAt) {
+    needOnline('delete a tenant who has access');
+    await revokeTenants(p, [email]);
+  }
+  await db.tenancies.update(tenancyId, { tenants: t.tenants.filter((x) => x.email.trim().toLowerCase() !== lower), dirty: 1 });
+  localChange();
+}
+
+/** Delete a whole tenancy and its inventories (OneDrive: tenancies/{id} goes to the recycle bin). */
+export async function deleteTenancy(tenancyId: string) {
+  const t = await db.tenancies.get(tenancyId);
+  if (!t) return;
+  const p = await db.properties.get(t.propertyId);
+  if (!p) return;
+  await assertLandlord(p.id);
+  if (p.folderId) {
+    needOnline('delete a tenancy');
+    await revokeTenants(p, t.tenants.filter((x) => x.invitedAt && !x.removedAt).map((x) => x.email));
+    await G.deleteByPath({ kind: 'folder', driveId: p.driveId!, folderId: p.folderId }, `tenancies/${t.id}`);
+  }
+  await purgeTenancy(tenancyId);
+  localChange();
+}
+
+/** Landlord: delete the property and its OneDrive folder (recycle bin). Tenant: remove it from this phone only. */
+export async function deleteProperty(propertyId: string) {
+  const p = await db.properties.get(propertyId);
+  if (!p) return;
+  if ((p.role || 'landlord') === 'landlord' && p.folderId && p.driveId && !p.accessRevoked) {
+    needOnline('delete a property');
+    await G.deleteItem(p.driveId, p.folderId); // also ends every tenant's access
+    const r = await rootTarget();
+    await G.deleteByPath(r.target, rootPath(r, `_private/${p.folderName}`)); // private documents
+  }
+  for (const t of await db.tenancies.where('propertyId').equals(propertyId).toArray()) await purgeTenancy(t.id);
+  for (const d of await db.documents.where('propertyId').equals(propertyId).toArray()) {
+    await db.blobs.delete(`${d.id}:doc`);
+    await db.documents.delete(d.id);
+  }
+  for (const r of await db.receipts.where('propertyId').equals(propertyId).toArray()) await db.receipts.delete(r.id);
+  for (const e of await db.emails.where('propertyId').equals(propertyId).toArray()) await db.emails.delete(e.id);
+  for (const r of await db.remoteFiles.where('propertyId').equals(propertyId).toArray()) await db.remoteFiles.delete(r.id);
+  await db.properties.delete(propertyId);
+  localChange();
 }

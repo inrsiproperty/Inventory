@@ -193,7 +193,16 @@ export class MockDrive {
       return json(403, { error: { code: 'accessDenied', message: 'Access denied' } });
     };
 
-    const p = decodeURIComponent(url.pathname);
+    let p = decodeURIComponent(url.pathname);
+    // The app's own folder (special/approot) lives at Apps/Inventory App in the user's drive.
+    if (p.startsWith('/v1.0/me/drive/special/approot:')) {
+      kind('approot');
+      p = p.replace('/v1.0/me/drive/special/approot:', '/v1.0/me/drive/root:/Apps/Inventory App');
+    }
+    if (p === '/v1.0/me/drive/root' && method === 'GET') {
+      kind('get-meta');
+      return json(200, this.meta(this.rootOf(user.drive)));
+    }
     if (p === '/v1.0/me') {
       kind('me');
       return json(200, { id: user.id, displayName: user.displayName, mail: user.mail, userPrincipalName: user.mail });
@@ -287,9 +296,34 @@ export class MockDrive {
         if ((page + 1) * 200 < value.length) return json(200, { value: slice, '@odata.nextLink': `${base}?token=${token}&page=${page + 1}` });
         return json(200, { value: slice, '@odata.deltaLink': `${base}?token=${this.seq}` });
       }
+      if (sub === '/children' && method === 'POST') {
+        kind('create-folder');
+        const b = JSON.parse(req.postData() || '{}');
+        if (!b.name || !b.folder) return json(400, { error: { code: 'invalidRequest', message: 'name and folder needed' } });
+        const clash = this.child(it.id, b.name);
+        if (clash) {
+          if (b['@microsoft.graph.conflictBehavior'] === 'fail') return json(409, { error: { code: 'nameAlreadyExists', message: 'The specified item name already exists.' } });
+          return json(200, this.meta(clash));
+        }
+        const f = this.ensureFolders(it.id, [b.name], user);
+        return json(201, this.meta(f));
+      }
       if (sub === '/children') {
         kind('children');
         return json(200, { value: [...this.items.values()].filter((x) => x.parentId === it.id && !x.deleted).map((x) => this.meta(x)) });
+      }
+      if (!sub && method === 'PATCH') {
+        kind('move');
+        if (!owner) return deny('move');
+        const b = JSON.parse(req.postData() || '{}');
+        const dest = b.parentReference?.id ? this.items.get(b.parentReference.id) : this.items.get(it.parentId);
+        if (!dest || dest.deleted || dest.driveId !== it.driveId) return json(400, { error: { code: 'invalidRequest', message: 'Bad destination' } });
+        if (this.ancestors(dest.id).some((x) => x.id === it.id)) return json(400, { error: { code: 'invalidRequest', message: 'Cannot move a folder into itself' } });
+        const name = b.name || it.name;
+        const clash = this.child(dest.id, name);
+        if (clash && clash.id !== it.id) return json(409, { error: { code: 'nameAlreadyExists', message: 'The specified item name already exists.' } });
+        Object.assign(it, { parentId: dest.id, name, ver: it.ver + 1, seq: ++this.seq, modified: new Date().toISOString(), modifiedBy: user });
+        return json(200, this.meta(it));
       }
       if (sub === '/invite' && method === 'POST') {
         kind('invite');

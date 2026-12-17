@@ -70,11 +70,23 @@ export function takeReturnRoute(): string | null {
   }
 }
 
-export async function signIn(): Promise<void> {
+/**
+ * Sign in. With an email (e.g. a Gmail address) Microsoft goes straight to that account,
+ * or offers to create a free Microsoft account for that same address if there isn't one.
+ */
+export async function signIn(opts: { email?: string } = {}): Promise<void> {
   rememberRoute();
   await initAuth();
   if (!pca) throw new Error('The app has no Microsoft client ID yet.');
-  await pca.loginRedirect({ scopes: SCOPES, prompt: 'select_account' });
+  const email = opts.email?.trim();
+  if (email) {
+    try {
+      localStorage.setItem('inventory.lastEmail', email);
+    } catch {
+      /* ignore */
+    }
+    await pca.loginRedirect({ scopes: SCOPES, loginHint: email, prompt: 'login' });
+  } else await pca.loginRedirect({ scopes: SCOPES, prompt: 'select_account' });
 }
 
 export async function signOut(): Promise<void> {

@@ -197,7 +197,7 @@ try {
   await L.page.getByTestId('join-link').waitFor();
   const joinLink = (await L.page.getByTestId('join-link').textContent()).trim().replace('http://localhost:5176/', APP);
   await shot(L.page, '01-landlord-sent');
-  await L.page.getByRole('button', { name: 'Close' }).first().click();
+  await L.page.getByRole('button', { name: 'Close' }).last().click();
   const perm = drive.permissions.find((x) => x.email === 'alex.morgan@example.com');
   log('join link', joinLink, 'permission', perm?.id, perm?.roles);
   await syncNow(L.page);

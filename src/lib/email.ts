@@ -1,5 +1,6 @@
 import { getMailToken } from './auth';
 import { db } from './db';
+import { docTypeInfo, getDocumentBlob } from './documents';
 import * as G from './graph';
 import { pdfForEmail } from './pdf';
 import { loadInventoryData } from './state';
@@ -25,7 +26,7 @@ function maxAttachment() {
 const esc = (s: string) => s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
 
 async function body(rec: EmailRecord, reduced: boolean, attached: boolean): Promise<string> {
-  const d = await loadInventoryData(rec.inventoryId);
+  const d = await loadInventoryData(rec.inventoryId!);
   if (!d) return '';
   const inv = d.inventory;
   const names = rec.to.map((t) => esc(t.name.split(' ')[0] || t.name)).join(' and ');
@@ -63,8 +64,12 @@ export async function pushEmails(isFatal: (e: unknown) => boolean) {
   }
   for (const rec of list) {
     try {
-      const exp = await db.exports.get(rec.exportId);
-      const pdf = await pdfForEmail(rec.inventoryId, rec.exportId, maxAttachment());
+      if (rec.docIds?.length) {
+        await sendDocuments(token, rec);
+        continue;
+      }
+      const exp = await db.exports.get(rec.exportId!);
+      const pdf = await pdfForEmail(rec.inventoryId!, rec.exportId!, maxAttachment());
       const name = (exp?.fileName || 'inventory.pdf').split('/').pop()!;
       await G.sendMail(token, {
         subject: rec.subject,
@@ -90,6 +95,45 @@ export async function pushEmails(isFatal: (e: unknown) => boolean) {
       });
     }
   }
+}
+
+/** Documents from the repository, attached while they fit; the rest are listed as "in the shared folder". */
+async function sendDocuments(token: string, rec: EmailRecord) {
+  const p = await db.properties.get(rec.propertyId);
+  const docs = (await db.documents.bulkGet(rec.docIds!)).filter((d) => !!d && !d.deleted);
+  const limit = maxAttachment();
+  let used = 0;
+  const attachments: { name: string; contentType: string; blob: Blob }[] = [];
+  const tooBig: string[] = [];
+  for (const d of docs) {
+    const blob = await getDocumentBlob(d!.id);
+    if (used + blob.size > limit) {
+      tooBig.push(d!.title);
+      continue;
+    }
+    used += blob.size;
+    attachments.push({ name: d!.fileName, contentType: d!.contentType, blob });
+  }
+  const names = rec.to.map((t) => esc(t.name.split(' ')[0] || t.name)).join(' and ');
+  const list = docs
+    .map((d) => {
+      const extra = [d!.issuedOn ? `issued ${esc(d!.issuedOn)}` : '', d!.expiresOn ? `valid until ${esc(d!.expiresOn)}` : ''].filter(Boolean).join(', ');
+      return `<li><strong>${esc(d!.title)}</strong>${d!.title !== docTypeInfo(d!.type).label ? ` (${esc(docTypeInfo(d!.type).label)})` : ''}${extra ? ` – ${extra}` : ''}</li>`;
+    })
+    .join('');
+  const html = `<p>Hello ${names},</p>
+<p>${docs.length === 1 ? 'Here is a document' : 'Here are documents'} for <strong>${esc(p?.address || '')}${p?.postcode ? ', ' + esc(p.postcode) : ''}</strong>:</p>
+<ul>${list}</ul>
+${tooBig.length ? `<p>${tooBig.map(esc).join(', ')} ${tooBig.length === 1 ? 'was' : 'were'} too large to attach. ${tooBig.length === 1 ? 'It is' : 'They are'} in the Documents section of Inventory App and in the shared OneDrive folder.</p>` : ''}
+<p>Please keep these for your records. You can also see them any time in Inventory App, under Documents.</p>
+<p>Sent from Inventory App on behalf of ${esc(p?.landlordName || 'your landlord')}.</p>`;
+  await G.sendMail(token, { subject: rec.subject, html, to: rec.to, cc: rec.cc, attachments });
+  await db.emails.update(rec.id, {
+    status: 'sent',
+    sentAt: new Date().toISOString(),
+    note: tooBig.length ? `not attached (too large): ${tooBig.join(', ')}` : undefined,
+    sync: undefined,
+  });
 }
 
 /** After the landlord allows email, try again. */

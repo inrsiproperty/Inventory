@@ -1,10 +1,16 @@
 import { useState } from 'react';
 import { SyncBadge } from '../components/SyncBadge';
 import { Button, Card, Chip, Empty, Field, Header, Icon, Screen, SectionTitle, Sheet, Thumb, inputCls } from '../components/ui';
-import { useUI } from '../components/Overlays';
+import { ReportIssueButton, useUI } from '../components/Overlays';
+import { ConfirmDeleteSheet } from '../components/ConfirmDelete';
+import { expiryState } from '../lib/documents';
+import type { RootLocation } from '../lib/root';
 import {
   createProperty,
   createTenancy,
+  deleteProperty,
+  deleteTenancy,
+  deleteTenant,
   joinLink,
   removeTenantAccess,
   sendToTenant,
@@ -14,7 +20,7 @@ import {
   type PropertyInput,
 } from '../lib/actions';
 import { loadInventoryData } from '../lib/state';
-import { db, readSettings, useLive } from '../lib/db';
+import { db, getKV, readSettings, useLive } from '../lib/db';
 import { go } from '../lib/router';
 import { defaultRoomChoices, type RoomChoice } from '../lib/templates';
 import type { Furnishing, Inventory, PropertyType, TenantRef } from '../lib/types';
@@ -50,6 +56,12 @@ export function PropertiesScreen() {
     }
     return out;
   }, []);
+  const docAlerts = useLive(async () => {
+    const out: Record<string, number> = {};
+    for (const d of await db.documents.toArray())
+      if (!d.deleted && ['soon', 'expired'].includes(expiryState(d).state)) out[d.propertyId] = (out[d.propertyId] || 0) + 1;
+    return out;
+  }, []);
   const tenantOnly = !!data?.length && data.every((x) => x.p.role === 'tenant');
   return (
     <>
@@ -63,10 +75,15 @@ export function PropertiesScreen() {
       />
       <Screen
         bottom={
-          tenantOnly ? undefined : (
-            <Button kind="primary" className="flex-1 text-lg" onClick={() => go('/property/new')} data-testid="add-property">
-              <Icon name="plus" /> Add property
-            </Button>
+          tenantOnly ? (
+            <ReportIssueButton ctx={{}} kind="primary" className="flex-1 text-lg" />
+          ) : (
+            <>
+              <Button kind="primary" className="flex-1 text-lg" onClick={() => go('/property/new')} data-testid="add-property">
+                <Icon name="plus" /> Add property
+              </Button>
+              <ReportIssueButton ctx={{}} className="flex-1 text-lg" />
+            </>
           )
         }
       >
@@ -102,6 +119,11 @@ export function PropertiesScreen() {
                     ⚠ {plural(badges[inv.id].open, 'dispute')} to answer
                   </p>
                 )}
+                {(p.role || 'landlord') === 'landlord' && !!docAlerts?.[p.id] && (
+                  <p className="text-sm font-semibold text-amber-800 dark:text-amber-200" data-testid="doc-alert">
+                    {plural(docAlerts[p.id], 'document')} expired or expiring soon
+                  </p>
+                )}
               </div>
             </Card>
           ))}
@@ -121,6 +143,16 @@ export function PropertiesScreen() {
 export function PropertyFormScreen({ id }: { id?: string }) {
   const existing = useLive(() => (id ? db.properties.get(id) : undefined), [id]);
   const [f, setF] = useState<PropertyInput | null>(id ? null : { address: '', postcode: '', type: 'flat', bedrooms: 2, furnishing: 'unfurnished' });
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const counts = useLive(async () => {
+    if (!id) return { invs: 0, locked: 0, docs: 0 };
+    const invs = await db.inventories.where('propertyId').equals(id).toArray();
+    return {
+      invs: invs.length,
+      locked: invs.filter((i) => i.status === 'locked' || i.status === 'signed').length,
+      docs: await db.documents.where('propertyId').equals(id).count(),
+    };
+  }, [id]);
   if (id && existing && !f) setF({ address: existing.address, postcode: existing.postcode, type: existing.type, bedrooms: existing.bedrooms, furnishing: existing.furnishing });
   if (!f) return null;
   const set = (p: Partial<PropertyInput>) => setF({ ...f, ...p });
@@ -188,7 +220,35 @@ export function PropertyFormScreen({ id }: { id?: string }) {
           </div>
         </Field>
         <p className="text-sm text-slate-600 dark:text-slate-400">You can pick a cover photo later from any inventory photo.</p>
+        {id && existing && (existing.role || 'landlord') === 'landlord' && (
+          <Button kind="danger" className="w-full mt-8" onClick={() => setConfirmDelete(true)} data-testid="delete-property">
+            <Icon name="trash" /> Delete property
+          </Button>
+        )}
       </Screen>
+      {confirmDelete && existing && (
+        <ConfirmDeleteSheet
+          title="Delete this property?"
+          confirmLabel="Delete property"
+          typeToConfirm
+          onClose={() => setConfirmDelete(false)}
+          onConfirm={async () => {
+            await deleteProperty(existing.id);
+            go('/', true);
+          }}
+        >
+          <p>
+            <strong>{existing.address}</strong> and everything in it will be deleted: {plural(counts?.invs || 0, 'inventory', 'inventories')}, photos,{' '}
+            {plural(counts?.docs || 0, 'document')} and tenancies. Any tenant loses access straight away.
+          </p>
+          {!!counts?.locked && (
+            <p className="font-semibold text-red-800 dark:text-red-200">
+              {plural(counts.locked, 'inventory is', 'inventories are')} signed. That is your evidence for the deposit: download the PDF first if you may need it.
+            </p>
+          )}
+          <p className="text-sm">In OneDrive the folder goes to your recycle bin, where you can restore it for a while if this was a mistake.</p>
+        </ConfirmDeleteSheet>
+      )}
     </>
   );
 }
@@ -205,6 +265,19 @@ export function PropertyScreen({ id }: { id: string }) {
     return { p, tenancies, invs, lockedIds };
   }, [id]);
   const { toast } = useUI();
+  const rootLoc = useLive(() => getKV<RootLocation>('rootLocation'), []);
+  const docInfo = useLive(async () => {
+    const docs = (await db.documents.where('propertyId').equals(id).toArray()).filter((d) => !d.deleted);
+    const me = await getKV<string>('currentUserId');
+    const receipts = await db.receipts.where('propertyId').equals(id).toArray();
+    return {
+      total: docs.length,
+      alerts: docs.filter((d) => ['soon', 'expired'].includes(expiryState(d).state)).length,
+      unconfirmed: docs.filter((d) => d.shared && !receipts.some((r) => r.docId === d.id && r.userId === me)).length,
+    };
+  }, [id]);
+  const [manage, setManage] = useState<{ tenancyId: string; t: TenantRef } | null>(null);
+  const [forget, setForget] = useState(false);
   const [startFor, setStartFor] = useState<string | null>(null);
   const [shareLink, setShareLink] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -274,13 +347,33 @@ export function PropertyScreen({ id }: { id: string }) {
             {p.type === 'flat' ? 'Flat' : 'House'} · {plural(p.bedrooms, 'bedroom')} · {p.furnishing === 'part' ? 'part furnished' : p.furnishing}
           </p>
           {landlord ? (
-            <p className="text-sm text-slate-600 dark:text-slate-400 mt-1">OneDrive folder: Property Inventories/{p.folderName}</p>
+            <p className="text-sm text-slate-600 dark:text-slate-400 mt-1 break-words" data-testid="property-folder">
+              OneDrive folder: {rootLoc?.path || 'Property Inventories'}/{p.folderName}
+            </p>
           ) : (
             <p className="text-sm text-slate-600 dark:text-slate-400 mt-1">
               Shared with you by {p.landlordName || 'your landlord'}
               {p.landlordEmail ? ` (${p.landlordEmail})` : ''}
             </p>
           )}
+        </Card>
+        <Card className="mt-3" onClick={() => go(`/property/${id}/documents`)} data-testid="open-documents">
+          <div className="flex items-center gap-3">
+            <Icon name="file" />
+            <div className="flex-1">
+              <p className="font-semibold">Documents</p>
+              <p className="text-sm text-slate-600 dark:text-slate-400">
+                {docInfo?.total ? plural(docInfo.total, 'document') : landlord ? 'Certificates, agreements and guides for this property' : 'Nothing shared yet'}
+              </p>
+              {landlord && !!docInfo?.alerts && (
+                <p className="text-sm font-semibold text-amber-800 dark:text-amber-200">{plural(docInfo.alerts, 'document')} expired or expiring soon</p>
+              )}
+              {!landlord && !!docInfo?.unconfirmed && (
+                <p className="text-sm font-semibold text-amber-800 dark:text-amber-200">{plural(docInfo.unconfirmed, 'document')} to look at</p>
+              )}
+            </div>
+            <Icon name="next" />
+          </div>
         </Card>
         {err && <p className="text-red-700 dark:text-red-300 mt-3" data-testid="property-error">{err}</p>}
         <SectionTitle>Tenancies</SectionTitle>
@@ -329,9 +422,9 @@ export function PropertyScreen({ id }: { id: string }) {
                     </Button>
                   )}
                 </div>
-                {landlord && t.tenants.some((x) => x.invitedAt) && (
+                {landlord && t.tenants.length > 0 && (
                   <div className="mt-4 border-t border-slate-200 dark:border-slate-800 pt-3 space-y-2">
-                    <p className="text-sm font-semibold text-slate-600 dark:text-slate-400">Tenant access</p>
+                    <p className="text-sm font-semibold text-slate-600 dark:text-slate-400">Tenants</p>
                     {t.tenants.map((x) => (
                       <div key={x.email} className="flex items-center gap-2 justify-between">
                         <div className="min-w-0">
@@ -340,14 +433,24 @@ export function PropertyScreen({ id }: { id: string }) {
                             {x.removedAt ? `Access removed ${formatDateTime(x.removedAt)}` : x.invitedAt ? `Invited ${formatDateTime(x.invitedAt)}` : 'Not invited yet'}
                           </p>
                         </div>
-                        {x.invitedAt && !x.removedAt && (
-                          <Button kind="danger" disabled={busy === 'remove:' + x.email} onClick={() => remove(t.id, x)} data-testid="remove-tenant">
-                            Remove tenant
-                          </Button>
-                        )}
+                        <div className="flex gap-1 shrink-0">
+                          {x.invitedAt && !x.removedAt && (
+                            <Button kind="danger" disabled={busy === 'remove:' + x.email} onClick={() => remove(t.id, x)} data-testid="remove-tenant">
+                              Remove access
+                            </Button>
+                          )}
+                          <button
+                            className="tap rounded-full p-2 text-red-700 dark:text-red-300"
+                            aria-label={`Delete ${x.name || x.email}`}
+                            onClick={() => setManage({ tenancyId: t.id, t: x })}
+                            data-testid="delete-tenant"
+                          >
+                            <Icon name="trash" className="w-5 h-5" />
+                          </button>
+                        </div>
                       </div>
                     ))}
-                    {p.driveId && (
+                    {p.driveId && t.tenants.some((x) => x.invitedAt && !x.removedAt) && (
                       <Button kind="ghost" onClick={() => setShareLink(joinLink(p))}>
                         Show the tenant's link again
                       </Button>
@@ -358,7 +461,41 @@ export function PropertyScreen({ id }: { id: string }) {
             );
           })}
         </div>
+        {!landlord && (
+          <Button kind="ghost" className="mt-6" onClick={() => setForget(true)} data-testid="forget-property">
+            Remove this property from my phone
+          </Button>
+        )}
       </Screen>
+      {manage && (
+        <ConfirmDeleteSheet
+          title={`Delete ${manage.t.name || manage.t.email}?`}
+          confirmLabel="Delete tenant"
+          onClose={() => setManage(null)}
+          onConfirm={async () => {
+            await deleteTenant(manage.tenancyId, manage.t.email);
+            toast(`${manage.t.name || manage.t.email} deleted`);
+            setManage(null);
+          }}
+        >
+          <p>Takes them off this tenancy, for example after they move out or if they were added by mistake.</p>
+          {manage.t.invitedAt && !manage.t.removedAt && <p>They also lose access to this property's OneDrive folder straight away.</p>}
+          <p className="text-sm">Anything they already signed or wrote in an inventory stays, as part of the record.</p>
+        </ConfirmDeleteSheet>
+      )}
+      {forget && (
+        <ConfirmDeleteSheet
+          title="Remove from this phone?"
+          confirmLabel="Remove"
+          onClose={() => setForget(false)}
+          onConfirm={async () => {
+            await deleteProperty(p.id);
+            go('/', true);
+          }}
+        >
+          <p>This only removes {p.address} from this phone. Nothing changes in your landlord's OneDrive. Download any PDFs you want to keep first.</p>
+        </ConfirmDeleteSheet>
+      )}
       {startFor && <StartCheckInSheet tenancyId={startFor} bedrooms={p.bedrooms} onClose={() => setStartFor(null)} />}
       {shareLink && <ShareLinkSheet link={shareLink} address={p.address} onClose={() => setShareLink(null)} />}
     </>
@@ -367,12 +504,15 @@ export function PropertyScreen({ id }: { id: string }) {
 
 function ShareLinkSheet({ link, address, onClose }: { link: string; address: string; onClose: () => void }) {
   const [copied, setCopied] = useState(false);
-  const text = `Here's the check-in inventory for ${address}. Please open this link on your phone, sign in with your Microsoft account (the email I invited), check each item, then sign: ${link}`;
+  const text = `Here's the check-in inventory for ${address}. Please open this link on your phone and sign in with the email I invited (if it's a Gmail or other address, tap "Use Gmail or another email"). Then check each item and sign: ${link}`;
   return (
     <Sheet open onClose={onClose} title="Sent to your tenant">
       <p className="mb-3">
         Microsoft has emailed them an invitation to the property's OneDrive folder. Also send them this link by text or email; it opens the app straight
         on the inventory. They have 7 days to review and sign.
+      </p>
+      <p className="mb-3 text-sm text-slate-600 dark:text-slate-400">
+        Tenants with Gmail or other addresses can use them: the app helps them make a free Microsoft account with that same address.
       </p>
       <p className="rounded-xl bg-slate-100 dark:bg-slate-800 p-3 text-sm break-all mb-3" data-testid="join-link">
         {link}
@@ -466,6 +606,9 @@ export function TenancyFormScreen({ propertyId, id }: { propertyId?: string; id?
   const [startDate, setStart] = useState(new Date().toISOString().slice(0, 10));
   const [endDate, setEnd] = useState('');
   const [depositRef, setDep] = useState('');
+  const [err, setErr] = useState<string>();
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const invCount = useLive(async () => (id ? (await db.inventories.where('tenancyId').equals(id).toArray()).length : 0), [id]);
   if (id && existing && !tenants) {
     setTenants(existing.tenants.length ? existing.tenants : [{ name: '', email: '' }]);
     setStart(existing.startDate);
@@ -477,9 +620,14 @@ export function TenancyFormScreen({ propertyId, id }: { propertyId?: string; id?
   const save = async () => {
     const clean = tenants.map((t) => ({ ...t, name: t.name.trim(), email: t.email.trim().toLowerCase() })).filter((t) => t.name || t.email);
     const input = { tenants: clean, startDate, endDate: endDate || undefined, depositRef: depositRef.trim() || undefined };
-    if (id) await updateTenancy(id, input);
-    else await createTenancy(pid!, input);
-    go(`/property/${pid}`, !id);
+    setErr(undefined);
+    try {
+      if (id) await updateTenancy(id, input);
+      else await createTenancy(pid!, input);
+      go(`/property/${pid}`, !id);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : 'Could not save');
+    }
   };
   return (
     <>
@@ -507,8 +655,8 @@ export function TenancyFormScreen({ propertyId, id }: { propertyId?: string; id?
               />
             </Field>
             {tenants.length > 1 && (
-              <Button kind="danger" onClick={() => setTenants(tenants.filter((_, j) => j !== i))}>
-                Remove tenant
+              <Button kind="danger" onClick={() => setTenants(tenants.filter((_, j) => j !== i))} data-testid="form-delete-tenant">
+                <Icon name="trash" className="w-5 h-5" /> Delete tenant
               </Button>
             )}
           </Card>
@@ -527,7 +675,33 @@ export function TenancyFormScreen({ propertyId, id }: { propertyId?: string; id?
         <Field label="Deposit scheme reference (optional)">
           <input className={inputCls} value={depositRef} onChange={(e) => setDep(e.target.value)} />
         </Field>
+        {err && <p className="text-red-700 dark:text-red-300 mb-3">{err}</p>}
+        {id && (
+          <Button kind="danger" className="w-full mt-6" onClick={() => setConfirmDelete(true)} data-testid="delete-tenancy">
+            <Icon name="trash" /> Delete tenancy
+          </Button>
+        )}
       </Screen>
+      {confirmDelete && existing && (
+        <ConfirmDeleteSheet
+          title="Delete this tenancy?"
+          confirmLabel="Delete tenancy"
+          typeToConfirm={!!invCount}
+          onClose={() => setConfirmDelete(false)}
+          onConfirm={async () => {
+            await deleteTenancy(existing.id);
+            go(`/property/${existing.propertyId}`, true);
+          }}
+        >
+          <p>
+            The tenancy for <strong>{existing.tenants.map((x) => x.name || x.email).join(', ') || 'unnamed tenants'}</strong>
+            {invCount ? ` and its ${plural(invCount, 'inventory', 'inventories')} (with photos and signatures)` : ''} will be deleted. Tenants on it lose access to the
+            property folder.
+          </p>
+          {!!invCount && <p className="font-semibold text-red-800 dark:text-red-200">Signed inventories are your deposit evidence. Download the PDF first if you may need it.</p>}
+          <p className="text-sm">In OneDrive the tenancy folder goes to your recycle bin.</p>
+        </ConfirmDeleteSheet>
+      )}
     </>
   );
 }

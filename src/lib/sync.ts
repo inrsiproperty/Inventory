@@ -1,14 +1,15 @@
 import { useEffect, useState } from 'react';
 import { applyStructureOp, lockIfComplete } from './actions';
 import { activeAccount, authConfigured, getToken } from './auth';
-import { ROOT_FOLDER } from './config';
+import { forgetRootPointerCheck, rootPath, rootTarget } from './root';
+import { DOC_META_RE, RECEIPT_RE, docBlob, docFileName, docPlace, receiptFileName } from './documents';
 import { currentUser, db, forRemote, getSettings } from './db';
 import { pushEmails } from './email';
 import { bus } from './events';
 import * as G from './graph';
-import { ENTRY_FILE_RE, SETTINGS_PATH, entryFileName, inventoryDir, propertyRootPath, tenancyDir } from './paths';
+import { ENTRY_FILE_RE, SETTINGS_PATH, SHARED_DOCS_DIR, entryFileName, inventoryDir, privateDocsDir, propertyRootPath, tenancyDir } from './paths';
 import { makeThumb } from './photos';
-import type { AppSettings, Entry, Inventory, Item, Photo, PhotoPayload, Property, Room, SignaturePayload, StructureOp, SyncMeta, Tenancy } from './types';
+import type { AppSettings, DocReceipt, Entry, Inventory, Item, Photo, PhotoPayload, Property, PropertyDocument, Room, SignaturePayload, StructureOp, SyncMeta, Tenancy } from './types';
 
 // Offline-first sync. Everything is already safe on the phone; this uploads it to
 // OneDrive, retrying with back-off, and pulls back anything new (delta query).
@@ -51,7 +52,7 @@ export function useSyncStatus(): SyncStatus {
 }
 
 export async function countPending() {
-  const [photos, props, tens, invs, entries, exps, settings, files, emails] = await Promise.all([
+  const [photos, props, tens, invs, entries, exps, settings, files, emails, docs, receipts] = await Promise.all([
     db.photos.where('uploadStatus').equals('pending').count(),
     db.properties.where('dirty').equals(1).count(),
     db.tenancies.where('dirty').equals(1).count(),
@@ -61,8 +62,10 @@ export async function countPending() {
     db.settings.where('dirty').equals(1).count(),
     db.files.where('uploadStatus').equals('pending').count(),
     db.emails.where('status').equals('pending').count(),
+    db.documents.where('dirty').equals(1).count(),
+    db.receipts.where('dirty').equals(1).count(),
   ]);
-  return { pendingPhotos: photos, pendingChanges: props + tens + invs + entries + exps + settings + files + emails };
+  return { pendingPhotos: photos, pendingChanges: props + tens + invs + entries + exps + settings + files + emails + docs + receipts };
 }
 
 async function refreshCounts() {
@@ -147,7 +150,8 @@ async function pushSettings() {
   if (props.length && props.every((p) => p.role === 'tenant')) return; // don't write into a tenant's own OneDrive
   const body = serSettings(s);
   try {
-    await G.upload({ kind: 'me-root' }, SETTINGS_PATH, body);
+    const r = await rootTarget();
+    await G.upload(r.target, rootPath(r, SETTINGS_PATH), body);
     const cur = await db.settings.get('app');
     if (cur && serSettings(cur) === body) await db.settings.update('app', { dirty: 0, sync: undefined });
   } catch (e) {
@@ -164,7 +168,8 @@ async function pushProperties() {
       let item: G.DriveItem;
       if (!p.folderId) {
         // First upload creates "Property Inventories/{slug}_{id}/" in the landlord's OneDrive.
-        item = await G.upload({ kind: 'me-root' }, `${propertyRootPath(p)}/property.json`, body);
+        const r = await rootTarget();
+        item = await G.upload(r.target, rootPath(r, `${propertyRootPath(p)}/property.json`), body);
         const driveId = item.parentReference?.driveId;
         const folderId = item.parentReference?.id;
         if (!driveId || !folderId) throw new Error('OneDrive did not return the folder');
@@ -362,6 +367,108 @@ async function pushExports() {
 
 // ---------- pull ----------
 
+// ---------- documents ----------
+
+const serDoc = (d: PropertyDocument) => JSON.stringify(forRemote(d), null, 2);
+
+async function removeDocFiles(p: Property, d: PropertyDocument, where: 'shared' | 'private') {
+  const { t, dir } = await docPlace(p, where);
+  for (const name of [d.storedName, docFileName(d)]) {
+    const it = await G.getItem(t, `${dir}/${name}`);
+    if (!it) continue;
+    await db.remoteFiles.delete(it.id);
+    await G.deleteItem(it.parentReference?.driveId || p.driveId!, it.id);
+  }
+}
+
+async function pushDocuments() {
+  const list = (await db.documents.where('dirty').equals(1).toArray()).filter(due);
+  for (const d of list) {
+    const p = await db.properties.get(d.propertyId);
+    if (!p?.folderId || p.role === 'tenant') continue;
+    try {
+      if (d.deleted) {
+        if (d.location) await removeDocFiles(p, d, d.location);
+        await db.blobs.delete(`${d.id}:doc`);
+        await db.documents.delete(d.id);
+        continue;
+      }
+      const want = d.shared ? 'shared' : 'private';
+      const { t, dir } = await docPlace(p, want);
+      if (d.location !== want) {
+        const blob = await docBlob(p, d);
+        if (!blob) throw new Error('The file is not on this phone or in OneDrive');
+        const item = await G.upload(t, `${dir}/${d.storedName}`, blob, { contentType: d.contentType });
+        if (want === 'shared') await rememberRemote(item, p.id);
+        if (d.location) await removeDocFiles(p, d, d.location);
+        await db.documents.update(d.id, { location: want });
+      }
+      const cur = (await db.documents.get(d.id))!;
+      const body = serDoc(cur);
+      const meta = await G.upload(t, `${dir}/${docFileName(cur)}`, body);
+      await rememberRemote(meta, p.id);
+      const after = await db.documents.get(d.id);
+      if (after && serDoc(after) === body && after.location === want && !after.deleted) await db.documents.update(d.id, { dirty: 0, sync: undefined });
+    } catch (e) {
+      if (isFatal(e)) throw e;
+      await db.documents.update(d.id, { sync: failed(d.sync, e) });
+    }
+  }
+}
+
+async function pushReceipts() {
+  const list = (await db.receipts.where('dirty').equals(1).toArray()).filter(due);
+  for (const r of list) {
+    const p = await db.properties.get(r.propertyId);
+    if (!p?.folderId || p.accessRevoked) continue;
+    try {
+      const item = await G.upload(target(p), `${SHARED_DOCS_DIR}/receipts/${receiptFileName(r)}`, JSON.stringify(forRemote(r), null, 2));
+      await rememberRemote(item, p.id);
+      await db.receipts.update(r.id, { dirty: 0, sync: undefined });
+    } catch (e) {
+      if (isFatal(e)) throw e;
+      await db.receipts.update(r.id, { sync: failed(r.sync, e) });
+    }
+  }
+}
+
+/** A document's metadata arrived from OneDrive. */
+async function ingestDoc(remote: PropertyDocument, p: Property, where: 'shared' | 'private') {
+  const cur = await db.documents.get(remote.id);
+  if (cur?.dirty) return;
+  const fileChanged = cur && (cur.storedName !== remote.storedName || cur.size !== remote.size);
+  if (fileChanged) await db.blobs.delete(`${remote.id}:doc`);
+  await db.documents.put({
+    ...remote,
+    propertyId: p.id,
+    location: where,
+    hasBlob: cur && !fileChanged ? cur.hasBlob : 0,
+    dirty: 0,
+  });
+}
+
+/** Landlord on another phone: private documents are outside the property folder, so list them. */
+async function pullPrivateDocs(p: Property) {
+  const r = await rootTarget();
+  const files = await G.listChildren(r.target, rootPath(r, privateDocsDir(p)));
+  const seen = new Set<string>();
+  for (const f of files) {
+    const m = DOC_META_RE.exec(f.name);
+    if (!m || !f.file) continue;
+    seen.add(m[1]);
+    const known = await db.remoteFiles.get(f.id);
+    if (known && known.eTag === f.eTag && (await db.documents.get(m[1]))) continue;
+    await ingestDoc(await readJson<PropertyDocument>(f.parentReference?.driveId || p.driveId!, f.id, f['@microsoft.graph.downloadUrl']), p, 'private');
+    await rememberRemote(f, p.id);
+  }
+  // Deleted on another phone.
+  for (const d of await db.documents.where('propertyId').equals(p.id).toArray())
+    if (d.location === 'private' && !d.dirty && !seen.has(d.id)) {
+      await db.blobs.delete(`${d.id}:doc`);
+      await db.documents.delete(d.id);
+    }
+}
+
 let discovered = false;
 
 async function readJson<T>(driveId: string, itemId: string, url?: string): Promise<T> {
@@ -372,9 +479,10 @@ async function readJson<T>(driveId: string, itemId: string, url?: string): Promi
 /** On a new phone: find property folders already in OneDrive. */
 async function discoverProperties() {
   if (discovered) return;
+  const root = await rootTarget();
   const s = await db.settings.get('app');
   if (!s || !s.dirty) {
-    const remote = await G.downloadByPath({ kind: 'me-root' }, SETTINGS_PATH).catch((e) => {
+    const remote = await G.downloadByPath(root.target, rootPath(root, SETTINGS_PATH)).catch((e) => {
       if (isFatal(e)) throw e;
       return null;
     });
@@ -384,11 +492,14 @@ async function discoverProperties() {
       await db.settings.put({ ...local, ...r, key: 'app', dirty: 0 });
     }
   }
-  const folders = await G.listChildren({ kind: 'me-root' }, ROOT_FOLDER);
+  const folders = root.prefix ? await G.listChildren(root.target, root.prefix) : await G.listChildrenById((root.target as { driveId: string }).driveId, (root.target as { folderId: string }).folderId).catch((e) => {
+    if (e instanceof G.GraphError && e.status === 404) return [];
+    throw e;
+  });
   const known = await db.properties.toArray();
   const knownFolders = new Set(known.map((p) => p.folderId));
   for (const f of folders) {
-    if (!f.folder || f.name === '_app' || knownFolders.has(f.id)) continue;
+    if (!f.folder || f.name.startsWith('_') || knownFolders.has(f.id)) continue;
     const driveId = f.parentReference?.driveId;
     if (!driveId) continue;
     const blob = await G.downloadByPath({ kind: 'folder', driveId, folderId: f.id }, 'property.json').catch(() => null);
@@ -485,6 +596,7 @@ async function pullProperty(p: Property) {
   }
   let items: G.DriveItem[];
   let deltaLink: string | undefined;
+  let fullListing = false; // a full listing (not delta) can't report deletions, so compare instead
   try {
     const res = await G.delta(p.driveId, p.folderId, p.deltaLink);
     items = res.items;
@@ -496,6 +608,7 @@ async function pullProperty(p: Property) {
       deltaLink = res.deltaLink;
     } else if (e instanceof G.GraphError && [400, 403, 405, 501].includes(e.status)) {
       items = await walkTree(p.driveId, p.folderId); // delta not offered here
+      fullListing = true;
     } else throw e;
   }
 
@@ -507,6 +620,19 @@ async function pullProperty(p: Property) {
     if (ENTRY_FILE_RE.test(known.name)) {
       const e = await db.entries.get(known.name.slice(-41, -5));
       if (e) await db.entries.update(e.id, { dirty: 1, sync: undefined });
+    } else if (DOC_META_RE.test(known.name)) {
+      const docId = DOC_META_RE.exec(known.name)![1];
+      const d = await db.documents.get(docId);
+      if (!d) continue;
+      if (p.role === 'tenant') {
+        // The landlord deleted it or stopped sharing it.
+        await db.blobs.delete(`${docId}:doc`);
+        await db.documents.delete(docId);
+        for (const r of await db.receipts.where('docId').equals(docId).toArray()) await db.receipts.delete(r.id);
+      } else if (d.location === 'shared' && !d.deleted) {
+        // Removed in OneDrive directly: put it back.
+        await db.documents.update(docId, { location: undefined, dirty: 1, sync: undefined });
+      }
     } else if (known.name.endsWith('.jpg')) {
       const photoId = known.name.slice(-40, -4);
       const ph = await db.photos.get(photoId);
@@ -567,6 +693,15 @@ async function pullProperty(p: Property) {
       }
     } else if (ENTRY_FILE_RE.test(f.name)) {
       await ingestEntry(await readJson<Entry>(driveId, f.id, url), f, (await db.properties.get(p.id)) || p);
+    } else if (DOC_META_RE.test(f.name)) {
+      // Documents are only ever shared by the landlord.
+      if (byLandlord(f, p)) await ingestDoc(await readJson<PropertyDocument>(driveId, f.id, url), (await db.properties.get(p.id)) || p, 'shared');
+    } else if (RECEIPT_RE.test(f.name)) {
+      const r = await readJson<DocReceipt>(driveId, f.id, url);
+      const by = f.createdBy?.user?.id;
+      // A receipt must be written by the person it names (or by an older client that didn't record it).
+      const mine = !by || by.toLowerCase() === (r.userId || '').toLowerCase();
+      if (mine && !(await db.receipts.get(r.id))?.dirty) await db.receipts.put({ ...r, propertyId: p.id, dirty: 0 });
     }
     await rememberRemote(f, p.id);
   };
@@ -578,6 +713,15 @@ async function pullProperty(p: Property) {
     handle,
   );
   if (deltaLink) await db.properties.update(p.id, { deltaLink });
+  if (fullListing && p.role === 'tenant') {
+    // Documents the landlord deleted or stopped sharing.
+    const present = new Set(items.filter((i) => !i.deleted && DOC_META_RE.test(i.name)).map((i) => DOC_META_RE.exec(i.name)![1]));
+    for (const d of await db.documents.where('propertyId').equals(p.id).toArray())
+      if (!present.has(d.id)) {
+        await db.blobs.delete(`${d.id}:doc`);
+        await db.documents.delete(d.id);
+      }
+  }
 }
 
 async function fetchMissingFiles() {
@@ -613,6 +757,7 @@ async function pullAll() {
   await discoverProperties();
   const props = (await db.properties.toArray()).filter((p) => p.folderId);
   for (const p of props) await pullProperty(p);
+  for (const p of props) if ((p.role || 'landlord') === 'landlord') await pullPrivateDocs(p);
   await fetchMissingThumbs();
   await fetchMissingFiles();
   // Landlord's phone: lock anything every party has now signed.
@@ -671,11 +816,14 @@ async function cycle() {
     await pushFiles();
     await pushEntries();
     await pushExports();
+    await pushDocuments();
+    await pushReceipts();
     await pullAll();
     // Anything created while we were pulling (including a lock and its signed PDF).
     await pushInventories();
     await pushEntries();
     await pushExports();
+    await pushDocuments();
     // Email the signed PDF to tenants (landlord's phone, once Microsoft has allowed it).
     await pushEmails(isFatal);
     await refreshCounts();
@@ -712,6 +860,7 @@ export function startSyncEngine() {
 /** Forget the delta position so the next sync re-reads every property folder. */
 export async function resyncFromOneDrive() {
   discovered = false;
+  forgetRootPointerCheck();
   const props = await db.properties.toArray();
   for (const p of props) await db.properties.update(p.id, { deltaLink: undefined });
   await syncNow();

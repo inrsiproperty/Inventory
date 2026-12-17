@@ -21,6 +21,7 @@ const paths: Record<string, string> = {
   image: 'M4 6.5A2.5 2.5 0 0 1 6.5 4h11A2.5 2.5 0 0 1 20 6.5v11a2.5 2.5 0 0 1-2.5 2.5h-11A2.5 2.5 0 0 1 4 17.5zM4 16l4.5-4.5 4 4 2.5-2.5L20 17.5M15 9.5h.01',
   walk: 'M13 4.5a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3zM10 22l2-7 3 3v4M8 12l2-4 4 1 2 4 3 1M10 8 7 9l-1 4',
   file: 'M7 3h7l5 5v13H7zM14 3v5h5M10 13h6M10 17h6',
+  folder: 'M3 7.5A1.5 1.5 0 0 1 4.5 6h4.8l2 2h8.2A1.5 1.5 0 0 1 21 9.5v8a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5z',
   edit: 'M4 20h4L19 9l-4-4L4 16zM14 6l4 4',
   trash: 'M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13',
   up: 'M12 19V5M6 11l6-6 6 6',
@@ -136,11 +137,12 @@ export function Chip({
   );
 }
 
-export function Card({ children, className, onClick }: { children: ReactNode; className?: string; onClick?: () => void }) {
+export function Card({ children, className, onClick, ...rest }: { children: ReactNode; className?: string; onClick?: () => void; 'data-testid'?: string }) {
   const Tag = onClick ? 'button' : 'div';
   return (
     <Tag
       onClick={onClick}
+      {...rest}
       className={classNames(
         'block w-full text-left rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4',
         onClick && 'active:bg-slate-50 dark:active:bg-slate-800',

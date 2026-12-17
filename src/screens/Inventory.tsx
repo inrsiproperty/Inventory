@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { useUI } from '../components/Overlays';
+import { ReportIssueButton, useUI } from '../components/Overlays';
 import { SyncBadge } from '../components/SyncBadge';
 import { Button, Card, Chip, Empty, Field, Header, Icon, Progress, Screen, SectionTitle, Sheet, Thumb, inputCls, pickImages } from '../components/ui';
 import {
@@ -455,6 +455,7 @@ export function RoomScreen({ id, roomId }: { id: string; roomId: string }) {
             </Button>
           </Card>
         )}
+        {!data.property.accessRevoked && <ReportIssueButton ctx={{ inventoryId: id, roomId }} className="w-full mb-3" label={`Report issue in ${room.name.toLowerCase()}`} />}
         {roomState && roomState.photos.length > 0 && (
           <div className="flex gap-2 overflow-x-auto mb-3" aria-label="Room photos">
             {roomState.photos.map((p) => (
@@ -667,6 +668,9 @@ export function ItemScreen({ id, itemId }: { id: string; itemId: string }) {
           </div>
         )}
         {err && <p className="text-red-700 dark:text-red-300 mt-2" data-testid="item-error">{err}</p>}
+        {!data.property.accessRevoked && (
+          <ReportIssueButton ctx={{ inventoryId: id, roomId: item.roomId, itemId }} className="w-full mt-4" label={data.readOnly ? 'Report an issue (post-sign)' : 'Report issue with this item'} />
+        )}
 
         {landlord && !data.readOnly && (
           <div className="mt-4 flex items-center justify-between">

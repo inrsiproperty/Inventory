@@ -8,11 +8,19 @@ export function Welcome({ error, invited }: { error?: string; invited?: boolean 
   const [clientId, setClientId] = useState('');
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState(error);
-  const go = async () => {
+  const [other, setOther] = useState(false);
+  const [email, setEmail] = useState(() => {
+    try {
+      return localStorage.getItem('inventory.lastEmail') || '';
+    } catch {
+      return '';
+    }
+  });
+  const go = async (withEmail?: string) => {
     setBusy(true);
     setErr(undefined);
     try {
-      await signIn();
+      await signIn({ email: withEmail });
     } catch (e) {
       setErr(e instanceof Error ? e.message : 'Sign-in failed');
       setBusy(false);
@@ -40,13 +48,54 @@ export function Welcome({ error, invited }: { error?: string; invited?: boolean 
       <div>
         {configured ? (
           <>
-            <Button kind="primary" className="w-full text-lg h-14" onClick={go} disabled={busy} data-testid="sign-in">
+            <Button kind="primary" className="w-full text-lg h-14" onClick={() => go()} disabled={busy} data-testid="sign-in">
               <Icon name="home" /> Sign in with Microsoft
             </Button>
+            <Button className="w-full text-lg h-14 mt-3" onClick={() => setOther(!other)} disabled={busy} aria-expanded={other} data-testid="sign-in-other-email">
+              ✉️ Use Gmail or another email
+            </Button>
+            {other && (
+              <form
+                className="mt-3 rounded-2xl border border-slate-300 dark:border-slate-700 p-4"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email.trim())) return setErr('Please enter your email address.');
+                  void go(email.trim());
+                }}
+                data-testid="other-email-form"
+              >
+                <p className="text-sm text-slate-700 dark:text-slate-300 mb-2">
+                  Your records are saved in OneDrive, so Microsoft looks after the sign-in. You don't need an Outlook address: a free Microsoft account can use
+                  your Gmail (or any) address.
+                </p>
+                <ol className="text-sm text-slate-700 dark:text-slate-300 list-decimal pl-5 mb-3 space-y-1">
+                  <li>Enter the email you use{invited ? ' (the one your landlord invited)' : ''}.</li>
+                  <li>If Microsoft doesn't know it yet, choose <strong>Create one</strong> / <strong>Create account</strong> and keep the same email.</li>
+                  <li>Microsoft emails you a code to check it's yours. Often that code is all you need to sign in, with no new password.</li>
+                </ol>
+                <input
+                  className={inputCls + ' mb-3'}
+                  type="email"
+                  inputMode="email"
+                  autoComplete="email"
+                  placeholder="you@gmail.com"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  aria-label="Your email address"
+                  data-testid="other-email"
+                />
+                <Button kind="primary" className="w-full h-12" type="submit" disabled={busy} data-testid="other-email-continue">
+                  Continue
+                </Button>
+                <p className="text-xs text-slate-500 mt-2">
+                  Signing in with a Google button isn't possible here, because Google accounts can't open OneDrive. Your Gmail address works fine.
+                </p>
+              </form>
+            )}
             {invited ? (
               <p className="text-sm text-slate-600 dark:text-slate-400 mt-3">
-                Sign in with the email address your landlord invited. No Microsoft account? Make a free one at <strong>signup.live.com</strong> with that
-                email, then come back to this link.
+                Sign in with the email address your landlord invited. Using Gmail or another email? Tap "Use Gmail or another email" and Microsoft will set
+                up a free account with that same address.
               </p>
             ) : (
               <p className="text-sm text-slate-600 dark:text-slate-400 mt-3">

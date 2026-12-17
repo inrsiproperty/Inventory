@@ -67,6 +67,8 @@ export interface Property {
   landlordId?: string; // Graph /me id of the landlord who owns the folder
   landlordName?: string;
   landlordEmail?: string;
+  /** Which checklist of documents applies (worked out from the postcode unless the landlord picks one) */
+  docRules?: DocRules;
   // local
   role?: Role; // this user's role for this property (default landlord)
   accessRevoked?: boolean; // tenant: the landlord removed access
@@ -307,9 +309,13 @@ export interface RoomTemplate {
 
 export interface EmailRecord {
   id: string;
-  inventoryId: string;
+  /** Signed-PDF emails only */
+  inventoryId?: string;
   propertyId: string;
-  exportId: string;
+  /** Signed-PDF emails only */
+  exportId?: string;
+  /** Document emails: the documents to attach */
+  docIds?: string[];
   to: { name: string; email: string }[];
   cc: { name: string; email: string }[];
   subject: string;
@@ -342,4 +348,69 @@ export interface RemoteFile {
   eTag: string;
   name: string;
   propertyId: string;
+}
+
+// ---------- Documents repository ----------
+
+export type DocRules = 'england' | 'scotland' | 'other';
+
+export type DocType =
+  | 'tenancy-agreement'
+  | 'gas-safety'
+  | 'eicr'
+  | 'epc'
+  | 'pat'
+  | 'how-to-rent'
+  | 'rra-info-sheet'
+  | 'easy-read-notes'
+  | 'deposit'
+  | 'alarms'
+  | 'legionella'
+  | 'licence'
+  | 'manual'
+  | 'insurance'
+  | 'right-to-rent'
+  | 'id-reference'
+  | 'other';
+
+export interface PropertyDocument {
+  id: string;
+  propertyId: string;
+  type: DocType;
+  title: string;
+  /** Original file name, e.g. "Gas Safe 2026.pdf" */
+  fileName: string;
+  /** Name in OneDrive: {id}_{safe file name} */
+  storedName: string;
+  contentType: string;
+  size: number;
+  issuedOn?: string; // YYYY-MM-DD
+  expiresOn?: string; // YYYY-MM-DD
+  notes?: string;
+  /** Visible to tenants (kept in the shared property folder) or private to the landlord */
+  shared: boolean;
+  createdAt: string;
+  createdBy: string;
+  updatedAt: string;
+  // local
+  /** Where it is in OneDrive now (undefined: not uploaded yet) */
+  location?: 'shared' | 'private';
+  hasBlob: 0 | 1;
+  deleted?: 0 | 1;
+  dirty: 0 | 1;
+  sync?: SyncMeta;
+}
+
+/** A tenant's "I've received this" for a shared document. */
+export interface DocReceipt {
+  id: string; // {docId}_{userId}
+  docId: string;
+  propertyId: string;
+  userId: string;
+  name: string;
+  email: string;
+  at: string;
+  // local
+  dirty: 0 | 1;
+  sync?: SyncMeta;
 }
